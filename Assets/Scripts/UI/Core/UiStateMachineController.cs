@@ -10,7 +10,8 @@ using UnityEngine.UI;
 
 namespace NeonDistrict.UI.Core
 {
-    public sealed class UiStateMachineController : MonoBehaviour
+    [DefaultExecutionOrder(-100)]
+    public sealed class UiStateMachineController : MonoBehaviour, IRuntimeFocusOwner
     {
         public const string AuditOverlayPanelId = "AuditOverlay";
 
@@ -36,10 +37,10 @@ namespace NeonDistrict.UI.Core
                 ChineseUiStyleFactory.AddVerticalLayout(card.gameObject, 24, 14f);
 
                 var title = ChineseUiStyleFactory.CreateText("Title", card, desc.DisplayNameZh, 26, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft, FontStyle.Bold);
-                title.gameObject.AddComponent<LayoutElement>().minHeight = 36f;
+                title.GetComponent<LayoutElement>().minHeight = 36f;
 
                 var hint = ChineseUiStyleFactory.CreateText("Hint", card, "终端容器已就绪，支持业务模块动态挂载。按 ESC 或点击下方按钮返回实机视图。", 16, ChineseUiStyleFactory.TextSecondary, TextAnchor.UpperLeft);
-                hint.gameObject.AddComponent<LayoutElement>().minHeight = 40f;
+                hint.GetComponent<LayoutElement>().minHeight = 40f;
 
                 ChineseUiStyleFactory.CreateButton("Btn_CloseTerminal", card, "返回实机 HUD (ESC)", onClose, ChineseUiStyleFactory.ButtonAccent, 17, 44f);
 
@@ -62,6 +63,7 @@ namespace NeonDistrict.UI.Core
         private UserSettingsData _settings = new UserSettingsData();
         private bool _initialized;
         private bool _disabledFocusUpdate;
+        private bool _guideFocused;
 
         private Text _auditLedgerText;
         private Text _auditReplayText;
@@ -79,13 +81,15 @@ namespace NeonDistrict.UI.Core
         public GameplayHudPanel GameplayHud { get; private set; }
         public PauseMenuPanel PauseMenu { get; private set; }
         public GameObject AuditOverlayRoot { get; private set; }
+        public Button CloseOnboardingButton { get; private set; }
 
         public CursorLockMode DesiredCursorLockMode { get; private set; } = CursorLockMode.Locked;
         public bool IsCursorLocked => DesiredCursorLockMode == CursorLockMode.Locked;
-        public bool IsGameplayInputEnabled => CurrentState == UiScreenState.GameplayHud && !IsAuditOverlayVisible;
+        public bool IsGameplayInputEnabled => CurrentState == UiScreenState.GameplayHud && !IsAuditOverlayVisible && !_guideFocused;
         public UserSettingsData CurrentSettings => _settings;
         public WeatherMode CurrentWeatherMode { get; private set; } = WeatherMode.ClearDusk;
 
+        internal event Action NewGameRequested;
         public event Action<UiScreenState, UiScreenState> OnScreenStateChanged;
         public event Action<bool> OnAuditOverlayToggled;
         public event Action<UserSettingsData> OnSettingsUpdated;
@@ -138,6 +142,7 @@ namespace NeonDistrict.UI.Core
 
             _initialized = true;
             Instance = this;
+            RuntimeFocusState.EscapeInputOwner = this;
             _audioController = audioController;
             BindFocusState(focusState);
 
@@ -184,6 +189,7 @@ namespace NeonDistrict.UI.Core
             if (panel == null) return;
             if (_panels.TryGetValue(panel.ScreenState, out var existing) && existing != panel && existing.RootObject != null)
             {
+                existing.SetVisible(false);
                 Destroy(existing.RootObject);
             }
             _panels[panel.ScreenState] = panel;
@@ -199,6 +205,7 @@ namespace NeonDistrict.UI.Core
             if (customOverlayRoot == null) return;
             if (AuditOverlayRoot != null && AuditOverlayRoot != customOverlayRoot)
             {
+                AuditOverlayRoot.SetActive(false);
                 Destroy(AuditOverlayRoot);
             }
             AuditOverlayRoot = customOverlayRoot;
@@ -231,6 +238,7 @@ namespace NeonDistrict.UI.Core
 
             PreviousState = CurrentState;
             CurrentState = nextState;
+            _guideFocused = false;
 
             foreach (var kv in _panels)
             {
@@ -269,6 +277,7 @@ namespace NeonDistrict.UI.Core
             }
 
             IsAuditOverlayVisible = visible;
+            _guideFocused = false;
             if (AuditOverlayRoot != null)
             {
                 AuditOverlayRoot.SetActive(IsAuditOverlayVisible);
@@ -364,12 +373,35 @@ namespace NeonDistrict.UI.Core
             return _panels.TryGetValue(state, out panel);
         }
 
+        public void DismissOnboarding()
+        {
+            if (CurrentState != UiScreenState.GameplayHud || IsAuditOverlayVisible) return;
+            GameplayHud.SetOnboardingVisible(false);
+            _guideFocused = false;
+            SyncRuntimeFocusState();
+            _audioController?.PlayUiToggle();
+        }
+
         private void Update()
         {
             if (!_initialized) return;
 
             var kb = Keyboard.current;
+            bool guideVisible = CurrentState == UiScreenState.GameplayHud && !IsAuditOverlayVisible &&
+                                GameplayHud.OnboardingPanelRoot.activeInHierarchy;
+            bool focusGuide = guideVisible && kb != null && kb.leftAltKey.isPressed;
+            if (_guideFocused != focusGuide)
+            {
+                _guideFocused = focusGuide;
+                SyncRuntimeFocusState();
+            }
             if (kb == null) return;
+            if (guideVisible && kb.hKey.wasPressedThisFrame)
+            {
+                DismissOnboarding();
+                return;
+            }
+            if (_guideFocused) return;
 
             if (kb.f9Key.wasPressedThisFrame)
             {
@@ -415,26 +447,19 @@ namespace NeonDistrict.UI.Core
         private void SyncRuntimeFocusState()
         {
             var desc = UiScreenCatalog.Get(CurrentState);
-            bool gameplayActive = CurrentState == UiScreenState.GameplayHud && !IsAuditOverlayVisible;
-            bool shouldPause = desc.PausesTime;
+            bool gameplayActive = IsGameplayInputEnabled;
+            DesiredCursorLockMode = gameplayActive ? CursorLockMode.Locked : CursorLockMode.None;
 
             if (_focusState != null)
             {
-                _focusState.CloseAllPanels();
-                if (CurrentState != UiScreenState.GameplayHud)
-                {
-                    _focusState.PushPanel(desc.PanelId, pauseTime: desc.PausesTime);
-                }
-                if (IsAuditOverlayVisible)
-                {
-                    _focusState.PushPanel(AuditOverlayPanelId, pauseTime: false);
-                }
+                _focusState.SetUiPanels(desc.BlocksGameplayInput ? desc.PanelId : null, desc.PausesTime,
+                    IsAuditOverlayVisible ? AuditOverlayPanelId : _guideFocused ? "Onboarding" : null);
+                return;
             }
 
-            DesiredCursorLockMode = gameplayActive ? CursorLockMode.Locked : CursorLockMode.None;
             Cursor.lockState = DesiredCursorLockMode;
             Cursor.visible = !gameplayActive;
-            Time.timeScale = shouldPause ? 0f : 1f;
+            Time.timeScale = desc.PausesTime ? 0f : 1f;
         }
 
         private void BuildCorePanels()
@@ -442,12 +467,21 @@ namespace NeonDistrict.UI.Core
             var hudGo = new GameObject("Panel_GameplayHud", typeof(RectTransform));
             GameplayHud = hudGo.AddComponent<GameplayHudPanel>();
             GameplayHud.Initialize(RootCanvas.transform);
+            var guide = GameplayHud.OnboardingPanelRoot;
+            guide.AddComponent<ContentSizeFitter>().verticalFit = ContentSizeFitter.FitMode.PreferredSize;
+            CloseOnboardingButton = ChineseUiStyleFactory.CreateButton("Btn_CloseOnboarding",
+                guide.transform, "关闭引导 H · 按住左 Alt 点击", DismissOnboarding,
+                ChineseUiStyleFactory.ButtonNormal, 16, 36f);
             _panels[UiScreenState.GameplayHud] = GameplayHud;
 
             var mainMenuGo = new GameObject("Panel_MainMenu", typeof(RectTransform));
             MainMenu = mainMenuGo.AddComponent<MainMenuPanel>();
             MainMenu.Initialize(RootCanvas.transform, _settings);
-            MainMenu.OnNewGameRequested += () => TransitionTo(UiScreenState.GameplayHud);
+            MainMenu.OnNewGameRequested += () =>
+            {
+                if (NewGameRequested != null) NewGameRequested();
+                else TransitionTo(UiScreenState.GameplayHud);
+            };
             MainMenu.OnSettingsChanged += HandleSettingsChanged;
             _panels[UiScreenState.MainMenu] = MainMenu;
 
@@ -480,19 +514,19 @@ namespace NeonDistrict.UI.Core
             ChineseUiStyleFactory.AddVerticalLayout(panel.gameObject, 18, 10f);
 
             var title = ChineseUiStyleFactory.CreateText("AuditTitle", panel, "F9 总账与系统一致性核查面板", 20, ChineseUiStyleFactory.AccentAmber, TextAnchor.MiddleLeft, FontStyle.Bold);
-            title.gameObject.AddComponent<LayoutElement>().minHeight = 30f;
+            title.GetComponent<LayoutElement>().minHeight = 30f;
 
             _auditLedgerText = ChineseUiStyleFactory.CreateText("AuditLedger", panel, "总账核对：守恒通过（差异 ¥0）", 15, ChineseUiStyleFactory.AccentEmerald, TextAnchor.MiddleLeft);
-            _auditLedgerText.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
+            _auditLedgerText.GetComponent<LayoutElement>().minHeight = 24f;
 
             _auditReplayText = ChineseUiStyleFactory.CreateText("AuditReplay", panel, "事件重放：一致性校验通过", 15, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft);
-            _auditReplayText.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
+            _auditReplayText.GetComponent<LayoutElement>().minHeight = 24f;
 
             _auditDomainText = ChineseUiStyleFactory.CreateText("AuditDomain", panel, "领域合规：载具 / 合约 / 势力状态合法", 15, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft);
-            _auditDomainText.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
+            _auditDomainText.GetComponent<LayoutElement>().minHeight = 24f;
 
             _auditSaveText = ChineseUiStyleFactory.CreateText("AuditSave", panel, "存档健康：校验正常，备份可用", 15, ChineseUiStyleFactory.TextSecondary, TextAnchor.MiddleLeft);
-            _auditSaveText.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
+            _auditSaveText.GetComponent<LayoutElement>().minHeight = 24f;
 
             ChineseUiStyleFactory.CreateButton("Btn_CloseAudit", panel, "收起核查面板 (F9 / ESC)", () => SetAuditOverlayVisible(false), ChineseUiStyleFactory.ButtonNormal, 15, 38f);
 
@@ -512,14 +546,16 @@ namespace NeonDistrict.UI.Core
 
         private void OnDestroy()
         {
+            if (RuntimeFocusState.EscapeInputOwner == this)
+                RuntimeFocusState.EscapeInputOwner = null;
             if (_focusState != null && _disabledFocusUpdate)
             {
                 _focusState.enabled = true;
                 _disabledFocusUpdate = false;
             }
-            Time.timeScale = 1f;
             if (Instance == this)
             {
+                Time.timeScale = 1f;
                 Instance = null;
             }
         }

@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using NeonDistrict.Core;
 using NeonDistrict.Core.Contracts;
-using NeonDistrict.Core.Factions;
 using NeonDistrict.Core.Models;
 using NeonDistrict.Gameplay.Contracts;
 using NeonDistrict.Gameplay.Vehicles;
@@ -98,6 +97,7 @@ namespace NeonDistrict.UI.Screens
 
         public void Initialize(Transform parent, GameDomainSession session, UiStateMachineController uiController = null)
         {
+            if (_session != session) TrackedContractId = string.Empty;
             _session = session;
             _uiController = uiController;
 
@@ -114,6 +114,8 @@ namespace NeonDistrict.UI.Screens
         public void BindSession(GameDomainSession session)
         {
             _session = session;
+            _lastRequestSignature = _lastRequestKey = string.Empty;
+            LastOperationWasReplay = false;
             if (_built)
             {
                 RebuildContractRows();
@@ -386,14 +388,14 @@ namespace NeonDistrict.UI.Screens
             UpdateToggleVisual(_depositBankButton, SelectedDepositAccount == AccountType.Bank);
             UpdateToggleVisual(_depositCashButton, SelectedDepositAccount == AccountType.Cash);
 
-            // Refresh 4 districts & faction standing
+            // Districts identify the local faction. Live prices and standings belong to the market.
             for (int i = 0; i < DefaultDistricts.Length && i < _districtTexts.Count; i++)
             {
                 var d = DefaultDistricts[i];
                 string factionInfo = "中立安全据点";
                 if (!string.IsNullOrEmpty(d.FactionId) && _session.Factions.TryGetStanding(d.FactionId, out var st))
                 {
-                    factionInfo = $"{st.DisplayName} · 声望 {st.Reputation:+#;-#;0} ({FormatHostility(st.HostilityLevel)}) · 折扣 {Mathf.RoundToInt((float)(st.DiscountRate * 100.0))}%";
+                    factionInfo = $"{st.DisplayName} · 按 B 查看黑市声望与折扣";
                 }
                 _districtTexts[i].text =
                     $"<b>{d.DisplayName}</b>  坐标 ({d.Coordinates.x:F0}, {d.Coordinates.z:F0})\n" +
@@ -496,13 +498,13 @@ namespace NeonDistrict.UI.Screens
             hLayout.childForceExpandWidth = true;
 
             var title = ChineseUiStyleFactory.CreateText("Title", headerRow.transform, "战术大地图与多阶段合约板  //  200m × 200m 四大街区态势", 23, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft, FontStyle.Bold);
-            title.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
+            title.GetComponent<LayoutElement>().flexibleWidth = 1f;
 
             var closeBtn = ChineseUiStyleFactory.CreateButton("Btn_CloseTactical", headerRow.transform, "返回实机 HUD (ESC)", () => _uiController?.TransitionTo(UiScreenState.GameplayHud), ChineseUiStyleFactory.ButtonNormal, 15, 38f);
             closeBtn.gameObject.GetComponent<LayoutElement>().preferredWidth = 190f;
 
             _accountsHeaderText = ChineseUiStyleFactory.CreateText("AccountsHeader", modal, "现金 ¥0 | 银行 ¥0 | 黑钱 ¥0 | 托管保证金 ¥0", 15, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft);
-            _accountsHeaderText.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
+            _accountsHeaderText.GetComponent<LayoutElement>().minHeight = 24f;
 
             // Body two columns
             var body = new GameObject("Body", typeof(RectTransform), typeof(HorizontalLayoutGroup));
@@ -519,26 +521,31 @@ namespace NeonDistrict.UI.Screens
 
             // Left: 200x200 District Map & Factions
             var mapCol = ChineseUiStyleFactory.CreatePanel("DistrictMapColumn", body.transform, ChineseUiStyleFactory.PanelCardBg, ChineseUiStyleFactory.BorderSubtle);
-            mapCol.gameObject.AddComponent<LayoutElement>().flexibleWidth = 0.44f;
+            var mapColSize = mapCol.gameObject.AddComponent<LayoutElement>();
+            mapColSize.preferredWidth = 0f;
+            mapColSize.flexibleWidth = 0.44f;
             ChineseUiStyleFactory.AddVerticalLayout(mapCol.gameObject, 14, 10f);
 
             var mapTitle = ChineseUiStyleFactory.CreateText("MapTitle", mapCol, "街区势力态势与设施坐标 (200m × 200m)", 17, ChineseUiStyleFactory.AccentAmber, TextAnchor.MiddleLeft, FontStyle.Bold);
-            mapTitle.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
+            mapTitle.GetComponent<LayoutElement>().minHeight = 24f;
 
+            var districts = ChineseUiStyleFactory.CreateScrollList("Districts", mapCol, 0, 10f);
             _districtTexts.Clear();
             for (int i = 0; i < DefaultDistricts.Length; i++)
             {
-                var card = ChineseUiStyleFactory.CreatePanel($"District_{DefaultDistricts[i].DistrictId}", mapCol, new Color(0.07f, 0.11f, 0.18f, 0.92f), ChineseUiStyleFactory.BorderSubtle);
+                var card = ChineseUiStyleFactory.CreatePanel($"District_{DefaultDistricts[i].DistrictId}", districts, new Color(0.07f, 0.11f, 0.18f, 0.92f), ChineseUiStyleFactory.BorderSubtle);
                 card.gameObject.AddComponent<LayoutElement>().minHeight = 82f;
                 ChineseUiStyleFactory.AddVerticalLayout(card.gameObject, 10, 4f);
                 var txt = ChineseUiStyleFactory.CreateText("DistrictInfo", card, DefaultDistricts[i].DisplayName, 14, ChineseUiStyleFactory.TextPrimary, TextAnchor.UpperLeft);
-                txt.gameObject.AddComponent<LayoutElement>().minHeight = 62f;
+                txt.GetComponent<LayoutElement>().minHeight = 62f;
                 _districtTexts.Add(txt);
             }
 
             // Right: Contracts & Active Contract
             var contractCol = ChineseUiStyleFactory.CreatePanel("ContractsColumn", body.transform, ChineseUiStyleFactory.PanelCardBg, ChineseUiStyleFactory.BorderSubtle);
-            contractCol.gameObject.AddComponent<LayoutElement>().flexibleWidth = 0.56f;
+            var contractColSize = contractCol.gameObject.AddComponent<LayoutElement>();
+            contractColSize.preferredWidth = 0f;
+            contractColSize.flexibleWidth = 0.56f;
             ChineseUiStyleFactory.AddVerticalLayout(contractCol.gameObject, 14, 10f);
 
             var topBar = new GameObject("DepositAccountBar", typeof(RectTransform), typeof(HorizontalLayoutGroup));
@@ -551,7 +558,7 @@ namespace NeonDistrict.UI.Screens
             tLayout.childForceExpandWidth = true;
 
             var cTitle = ChineseUiStyleFactory.CreateText("ContractsTitle", topBar.transform, "多阶段分支合约列表（保证金托管）", 17, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft, FontStyle.Bold);
-            cTitle.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
+            cTitle.GetComponent<LayoutElement>().flexibleWidth = 1f;
 
             _depositBankButton = ChineseUiStyleFactory.CreateButton("Btn_DepositBank", topBar.transform, "银行托管", () => SetDepositAccount(AccountType.Bank), ChineseUiStyleFactory.ButtonAccent, 14, 34f);
             _depositBankButton.GetComponent<LayoutElement>().preferredWidth = 110f;
@@ -569,7 +576,7 @@ namespace NeonDistrict.UI.Screens
             aLayout.childForceExpandWidth = true;
 
             _activeContractText = ChineseUiStyleFactory.CreateText("ActiveContractInfo", activeBox, "当前无进行中合约。", 14, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft);
-            _activeContractText.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
+            _activeContractText.GetComponent<LayoutElement>().flexibleWidth = 1f;
 
             var actionsCol = new GameObject("ActiveContractActions", typeof(RectTransform));
             actionsCol.transform.SetParent(activeBox, false);
@@ -597,17 +604,13 @@ namespace NeonDistrict.UI.Screens
             settlementBox.gameObject.AddComponent<LayoutElement>().minHeight = 40f;
             ChineseUiStyleFactory.AddVerticalLayout(settlementBox.gameObject, 8, 2f);
             _lastSettlementText = ChineseUiStyleFactory.CreateText("LastSettlementInfo", settlementBox, "最近合约结算摘要：暂无已完结或中止记录。", 13, ChineseUiStyleFactory.TextSecondary, TextAnchor.MiddleLeft);
-            _lastSettlementText.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
+            _lastSettlementText.GetComponent<LayoutElement>().minHeight = 24f;
 
             // List container
-            var listGo = new GameObject("ContractList", typeof(RectTransform));
-            listGo.transform.SetParent(contractCol, false);
-            listGo.AddComponent<LayoutElement>().flexibleHeight = 1f;
-            ChineseUiStyleFactory.AddVerticalLayout(listGo, 0, 8f);
-            _contractListRoot = listGo.transform;
+            _contractListRoot = ChineseUiStyleFactory.CreateScrollList("ContractList", contractCol, 4, 8f);
 
             _statusText = ChineseUiStyleFactory.CreateText("TacticalStatus", modal, "准备就绪：接取合约需缴纳保证金（银行/现金），严禁使用未清洗黑钱。", 14, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft);
-            _statusText.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
+            _statusText.GetComponent<LayoutElement>().minHeight = 24f;
         }
 
         private void RebuildContractRows()
@@ -615,7 +618,9 @@ namespace NeonDistrict.UI.Screens
             if (_contractListRoot == null) return;
             for (int i = _contractListRoot.childCount - 1; i >= 0; i--)
             {
-                Destroy(_contractListRoot.GetChild(i).gameObject);
+                var oldRow = _contractListRoot.GetChild(i).gameObject;
+                oldRow.SetActive(false);
+                Destroy(oldRow);
             }
             _contractRows.Clear();
 
@@ -630,13 +635,13 @@ namespace NeonDistrict.UI.Screens
                 ChineseUiStyleFactory.AddVerticalLayout(card.gameObject, 8, 3f);
 
                 var titleTxt = ChineseUiStyleFactory.CreateText("Title", card, cfg.Title, 16, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft, FontStyle.Bold);
-                titleTxt.gameObject.AddComponent<LayoutElement>().minHeight = 22f;
+                titleTxt.GetComponent<LayoutElement>().minHeight = 22f;
 
                 var metaTxt = ChineseUiStyleFactory.CreateText("Meta", card, string.Empty, 13, ChineseUiStyleFactory.TextSecondary, TextAnchor.MiddleLeft);
-                metaTxt.gameObject.AddComponent<LayoutElement>().minHeight = 18f;
+                metaTxt.GetComponent<LayoutElement>().minHeight = 18f;
 
                 var rewardTxt = ChineseUiStyleFactory.CreateText("Reward", card, string.Empty, 13, ChineseUiStyleFactory.AccentAmber, TextAnchor.MiddleLeft);
-                rewardTxt.gameObject.AddComponent<LayoutElement>().minHeight = 18f;
+                rewardTxt.GetComponent<LayoutElement>().minHeight = 18f;
 
                 var btnRow = new GameObject("Buttons", typeof(RectTransform), typeof(HorizontalLayoutGroup));
                 btnRow.transform.SetParent(card, false);
@@ -690,19 +695,6 @@ namespace NeonDistrict.UI.Screens
             if (btn == null) return;
             var img = btn.GetComponent<Image>();
             if (img != null) img.color = active ? ChineseUiStyleFactory.ButtonAccent : ChineseUiStyleFactory.ButtonNormal;
-        }
-
-        private static string FormatHostility(FactionHostilityLevel level)
-        {
-            switch (level)
-            {
-                case FactionHostilityLevel.Allied: return "盟友";
-                case FactionHostilityLevel.Friendly: return "友好";
-                case FactionHostilityLevel.Neutral: return "中立";
-                case FactionHostilityLevel.Unfriendly: return "冷淡";
-                case FactionHostilityLevel.Hostile: return "敌对";
-                default: return level.ToString();
-            }
         }
 
         private void RefreshLastSettlementSummary()

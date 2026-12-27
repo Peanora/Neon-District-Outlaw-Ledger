@@ -216,11 +216,65 @@ namespace NeonDistrict.Tests.PlayMode.UI
             yield return TapKey(_keyboard, Key.Escape);
             if (!VerifyFocus(failures, ui, bootstrap.FocusState, "MainMenu ESC guard", UiScreenState.MainMenu, false, false, 0f)) exp03Ok = false;
 
-            // Start New Game via MainMenu button -> GameplayHud
-            ui.MainMenu.NewGameButton.onClick.Invoke();
+            // Start New Game via real pointer click on MainMenu button -> GameplayHud
+            var initialSession = coord.Session;
+            bool newGameClickOk = true;
+            yield return ClickButton(_mouse, ui.MainMenu.NewGameButton, "新建游戏", failures, "MainMenu NewGame pointer click", ok => newGameClickOk = ok);
             yield return null;
             yield return new WaitForFixedUpdate();
-            if (!VerifyFocus(failures, ui, bootstrap.FocusState, "MainMenu -> NewGame -> GameplayHud", UiScreenState.GameplayHud, false, true, 1f)) exp03Ok = false;
+            // Let the animation driver evaluate the new session pose before capturing it.
+            yield return null;
+            if (!newGameClickOk)
+            {
+                exp01Ok = false;
+                exp03Ok = false;
+            }
+            if (!VerifyFocus(failures, ui, bootstrap.FocusState, "MainMenu -> NewGame -> GameplayHud", UiScreenState.GameplayHud, false, true, 1f))
+            {
+                exp01Ok = false;
+                exp03Ok = false;
+            }
+            if (coord.Session == initialSession || ui.GameplayHud == null || !ui.GameplayHud.OnboardingPanelRoot.activeInHierarchy)
+            {
+                exp01Ok = false;
+                exp03Ok = false;
+                failures.Add("MainMenu NewGame pointer click did not create a fresh session or show Chinese onboarding guide.");
+            }
+
+            // Focus and dismiss Chinese onboarding guide via LeftAlt + real pointer click
+            InputSystem.QueueStateEvent(_keyboard, new KeyboardState(Key.LeftAlt));
+            yield return null;
+            if (!_keyboard.leftAltKey.isPressed)
+            {
+                exp01Ok = false;
+                exp03Ok = false;
+                failures.Add("LeftAlt key input did not arrive while focusing Chinese onboarding guide.");
+            }
+            if (!VerifyFocus(failures, ui, bootstrap.FocusState, "Onboarding focus (LeftAlt)", UiScreenState.GameplayHud, false, false, 1f))
+            {
+                exp01Ok = false;
+                exp03Ok = false;
+            }
+            bool closeGuideClickOk = true;
+            yield return ClickButton(_mouse, ui.CloseOnboardingButton, "关闭引导", failures, "Close Chinese onboarding pointer click", ok => closeGuideClickOk = ok);
+            if (!closeGuideClickOk)
+            {
+                exp01Ok = false;
+                exp03Ok = false;
+            }
+            InputSystem.QueueStateEvent(_keyboard, new KeyboardState());
+            yield return null;
+            if (!VerifyFocus(failures, ui, bootstrap.FocusState, "After closing Chinese onboarding", UiScreenState.GameplayHud, false, true, 1f))
+            {
+                exp01Ok = false;
+                exp03Ok = false;
+            }
+            if (ui.GameplayHud != null && ui.GameplayHud.OnboardingPanelRoot.activeSelf)
+            {
+                exp01Ok = false;
+                exp03Ok = false;
+                failures.Add("Chinese onboarding guide remained visible after real pointer click dismissal.");
+            }
 
             // Verify modern UGUI Canvas + CanvasScaler + crisp Chinese dynamic font HUD (zero legacy OnGUI)
             if (ui.RootCanvas != null && ui.RootCanvas.isActiveAndEnabled && ui.GameplayHud != null && ui.GameplayHud.IsVisible)
@@ -336,7 +390,7 @@ namespace NeonDistrict.Tests.PlayMode.UI
                     }
                 }
 
-                Bounds charBounds = NeonDistrictWorldBuilder.ComputeCombinedBounds(player.CharacterVisualRoot.gameObject);
+                Bounds charBounds = MeasureVisiblePose(renderers);
                 charBoundsSize = charBounds.size;
                 uprightDot = Vector3.Dot(player.CharacterVisualRoot.up, Vector3.up);
                 feetDelta = Mathf.Abs(player.FeetWorldY - player.GroundWorldY);
@@ -355,8 +409,7 @@ namespace NeonDistrict.Tests.PlayMode.UI
                     failures.Add($"Player pawn visibility check failed: renderers={activePlayerRenderers}, bounds={charBoundsSize}, inFrustum={inCameraFrustum}, shot={verifiedPlayerShotPath}");
                 }
 
-                // Humanoid SkinnedMeshRenderer bounds use T-pose bind-pose arm span on X (~1.96m vs ~1.81m height),
-                // so validate standing height against torso depth and arm-span ratio, plus humanoid head-above-hips order.
+                // Check standing height, arm-span ratio and humanoid head-above-hips order.
                 float minHoriz = Mathf.Min(charBounds.size.x, charBounds.size.z);
                 float maxHoriz = Mathf.Max(charBounds.size.x, charBounds.size.z);
                 bool boundsUpright = charBounds.size.y >= 1.2f
@@ -465,11 +518,15 @@ namespace NeonDistrict.Tests.PlayMode.UI
                 crouchVerified = crouchedOk && uncrouchedOk;
             }
 
-            // Cycle all 7 UI states via real InputSystem keys + ESC returns
-            yield return TapKey(_keyboard, Key.M);
-            if (!VerifyFocus(failures, ui, bootstrap.FocusState, "Open TacticalMap (M)", UiScreenState.TacticalMapAndContracts, false, false, 0f)) exp03Ok = false;
-            yield return TapKey(_keyboard, Key.Escape);
-            if (!VerifyFocus(failures, ui, bootstrap.FocusState, "Close TacticalMap (ESC)", UiScreenState.GameplayHud, false, true, 1f)) exp03Ok = false;
+            // Cycle all 7 UI states via real InputSystem keys + ESC returns,
+            // including on-foot conflict input blocking & control/camera recovery.
+            bool onFootFocusOk = true;
+            yield return VerifyUiFocusConflictAndRecovery(coord, ui, bootstrap, failures, driving: false, "OnFoot TacticalMap Focus", ok => onFootFocusOk = ok);
+            if (!onFootFocusOk)
+            {
+                exp01Ok = false;
+                exp03Ok = false;
+            }
 
             yield return TapKey(_keyboard, Key.Tab);
             if (!VerifyFocus(failures, ui, bootstrap.FocusState, "Open SafehouseTerminal (Tab)", UiScreenState.SafehouseTerminal, false, false, 0f)) exp03Ok = false;
@@ -721,6 +778,17 @@ namespace NeonDistrict.Tests.PlayMode.UI
             buySedanBtn?.onClick.Invoke(); // burst idempotency
             yield return null;
 
+            // The starter sedan can already be on the street or penalized by the earlier contract.
+            if (coord.Session.Vehicles.TryGetVehicle("veh_sedan_01", out var starter))
+            {
+                if (starter.State == VehicleState.PoliceImpounded)
+                    coord.GaragePanel.GetRedeemButton("veh_sedan_01")?.onClick.Invoke();
+                else if (starter.State == VehicleState.DamagedNeedsRepair)
+                    coord.GaragePanel.GetRepairButton("veh_sedan_01")?.onClick.Invoke();
+                else if (starter.State == VehicleState.StreetInUse)
+                    coord.GaragePanel.GetParkButton("veh_sedan_01")?.onClick.Invoke();
+                yield return null;
+            }
             coord.GaragePanel.GetDeployButton("veh_sedan_01")?.onClick.Invoke();
             yield return null;
             yield return TapKey(_keyboard, Key.Escape);
@@ -740,22 +808,45 @@ namespace NeonDistrict.Tests.PlayMode.UI
                 yield return new WaitForFixedUpdate();
 
                 // Mount via real E key
-                yield return TapKey(_keyboard, Key.E);
+                bool foundSedan = coord.VehicleMount.TryGetMountCandidate(out var candidate) && candidate.Root == sedan.gameObject;
+                bool eReceived = false;
+                yield return TapKey(_keyboard, Key.E, () => eReceived = Keyboard.current == _keyboard && _keyboard.eKey.isPressed);
                 yield return null;
-                if (!coord.VehicleMount.IsMounted || !ui.GameplayHud.DrivingPanelRoot.activeSelf)
+                if (!eReceived || !foundSedan || !coord.VehicleMount.IsMounted || coord.VehicleMount.CurrentVehicle != sedan ||
+                    !ui.GameplayHud.DrivingPanelRoot.activeSelf)
                 {
                     exp02Ok = false;
-                    failures.Add($"Real E-key mount or HUD driving telemetry failed: mounted={coord.VehicleMount.IsMounted}, hudDriving={ui.GameplayHud.DrivingPanelRoot.activeSelf}");
+                    failures.Add($"Real E-key mount or HUD driving telemetry failed: E={eReceived}, candidate={candidate.Root}, " +
+                        $"state={sedan.CurrentState}, durability={sedan.Durability}, distance={candidate.Distance:F2}, " +
+                        $"ui={ui.CurrentState}, rejected={coord.VehicleMount.LastRejectionCode}, mounted={coord.VehicleMount.IsMounted}, " +
+                        $"car={coord.VehicleMount.CurrentVehicle}, expected={sedan}, hudDriving={ui.GameplayHud.DrivingPanelRoot.activeSelf}");
                 }
 
                 // Drive forward with W + LeftShift (Nitro)
                 Vector3 driveStart = sedan.transform.position;
-                yield return HoldKeysFixedFrames(_keyboard, new[] { Key.W, Key.LeftShift }, 30);
+                int inputSteps = 0, boostSteps = 0;
+                float peakSpeed = 0f;
+                yield return HoldKeysFixedFrames(_keyboard, new[] { Key.W, Key.LeftShift }, 30, () =>
+                {
+                    if (Keyboard.current == _keyboard && _keyboard.wKey.isPressed && _keyboard.leftShiftKey.isPressed)
+                        inputSteps++;
+                    if (sedan.IsNitroActive) boostSteps++;
+                    peakSpeed = Mathf.Max(peakSpeed, sedan.CurrentSpeedMps);
+                });
                 drivenMeters = Vector3.Distance(new Vector3(driveStart.x, 0f, driveStart.z), new Vector3(sedan.transform.position.x, 0f, sedan.transform.position.z));
-                if (drivenMeters < 1.8f)
+                if (inputSteps == 0 || boostSteps == 0 || drivenMeters < 1.8f)
                 {
                     exp02Ok = false;
-                    failures.Add($"Real W+Shift driving displacement too small: {drivenMeters:F2}m");
+                    failures.Add($"Real W+Shift driving: input={inputSteps}/30, nitro={boostSteps}/30, controlled={sedan.IsPlayerControlled}, peak={peakSpeed:F2}m/s, displacement={drivenMeters:F2}m (minimum 1.8m)");
+                }
+
+                // Verify driving-state UI open/close blocks conflicting inputs and restores driving control & chase camera
+                bool drivingFocusOk = true;
+                yield return VerifyUiFocusConflictAndRecovery(coord, ui, bootstrap, failures, driving: true, "Driving TacticalMap Focus", ok => drivingFocusOk = ok);
+                if (!drivingFocusOk)
+                {
+                    exp01Ok = false;
+                    exp03Ok = false;
                 }
 
                 // Dismount via real E key
@@ -930,6 +1021,10 @@ namespace NeonDistrict.Tests.PlayMode.UI
             {
                 failures.Add($"[{stage}] CursorLockMode mismatch: expected={expectedLock}, ui={ui.DesiredCursorLockMode}, focus={focus?.DesiredCursorLockMode}");
             }
+            if (ui.IsGameplayInputEnabled != expectedLocked || (focus != null && focus.IsGameplayInputEnabled != expectedLocked))
+            {
+                failures.Add($"[{stage}] IsGameplayInputEnabled mismatch: expected={expectedLocked}, ui={ui.IsGameplayInputEnabled}, focus={focus?.IsGameplayInputEnabled}");
+            }
             if (Cursor.visible != expectedVisible)
             {
                 failures.Add($"[{stage}] Cursor.visible mismatch: expected={expectedVisible}, actual={Cursor.visible}");
@@ -952,6 +1047,40 @@ namespace NeonDistrict.Tests.PlayMode.UI
             playerRig.SetCameraAngles(yawDegrees, 10f);
         }
 
+        private static Bounds MeasureVisiblePose(Renderer[] renderers)
+        {
+            // Culling bounds can lag the rig. Sample the posed vertices in world space.
+            var bounds = new Bounds();
+            bool initialized = false;
+            var mesh = new Mesh();
+            try
+            {
+                foreach (var renderer in renderers)
+                {
+                    if (!renderer || !renderer.enabled) continue;
+                    Bounds part = renderer.bounds;
+                    if (renderer is SkinnedMeshRenderer skin && skin.sharedMesh)
+                    {
+                        skin.BakeMesh(mesh, false);
+                        var vertices = mesh.vertices;
+                        if (vertices.Length == 0) continue;
+                        var matrix = skin.transform.localToWorldMatrix;
+                        part = new Bounds(matrix.MultiplyPoint3x4(vertices[0]), Vector3.zero);
+                        for (int i = 1; i < vertices.Length; i++)
+                            part.Encapsulate(matrix.MultiplyPoint3x4(vertices[i]));
+                    }
+                    if (initialized) bounds.Encapsulate(part);
+                    else bounds = part;
+                    initialized = true;
+                }
+                return bounds;
+            }
+            finally
+            {
+                UnityEngine.Object.Destroy(mesh);
+            }
+        }
+
         private static IEnumerator WaitFixedFrames(int count)
         {
             for (int i = 0; i < count; i++)
@@ -960,23 +1089,172 @@ namespace NeonDistrict.Tests.PlayMode.UI
             }
         }
 
-        private static IEnumerator TapKey(Keyboard kb, Key key)
+        private static IEnumerator ClickButton(
+            Mouse mouse,
+            Button button,
+            string expectedLabel,
+            List<string> failures,
+            string stage,
+            Action<bool> onResult = null)
+        {
+            if (button == null)
+            {
+                failures.Add($"[{stage}] Target button missing ({expectedLabel}).");
+                onResult?.Invoke(false);
+                yield break;
+            }
+
+            Canvas.ForceUpdateCanvases();
+            var rect = (RectTransform)button.transform;
+            Vector2 point = RectTransformUtility.WorldToScreenPoint(null, rect.TransformPoint(rect.rect.center));
+            int clicks = 0;
+            UnityEngine.Events.UnityAction onClick = () => clicks++;
+            button.onClick.AddListener(onClick);
+            try
+            {
+                var state = new MouseState { position = point };
+                InputSystem.QueueStateEvent(mouse, state);
+                yield return null;
+                InputSystem.QueueStateEvent(mouse, state.WithButton(MouseButton.Left));
+                yield return null;
+                bool pressed = mouse.leftButton.isPressed;
+                InputSystem.QueueStateEvent(mouse, new MouseState { position = point });
+                yield return null;
+
+                var labelText = button.GetComponentInChildren<Text>(true);
+                bool labelOk = labelText != null && !string.IsNullOrEmpty(labelText.text) && labelText.text.Contains(expectedLabel);
+                bool ok = labelOk && pressed && !mouse.leftButton.isPressed && clicks == 1;
+                if (!ok)
+                {
+                    failures.Add($"[{stage}] Real pointer click failed for '{expectedLabel}': label='{labelText?.text}', point={point}, pressed={pressed}, released={!mouse.leftButton.isPressed}, clicks={clicks}");
+                }
+                onResult?.Invoke(ok);
+            }
+            finally
+            {
+                if (button != null)
+                {
+                    button.onClick.RemoveListener(onClick);
+                }
+            }
+        }
+
+        private IEnumerator VerifyUiFocusConflictAndRecovery(
+            GameRuntimeCoordinator coord,
+            UiStateMachineController ui,
+            NeonDistrictBootstrap bootstrap,
+            List<string> failures,
+            bool driving,
+            string stagePrefix,
+            Action<bool> onResult = null)
+        {
+            int beforeCount = failures.Count;
+            var player = bootstrap?.PlayerRig;
+            var car = coord?.VehicleMount?.CurrentVehicle;
+            var cam = player != null && player.FollowCamera != null ? player.FollowCamera : Camera.main;
+            if (player == null || cam == null || (driving && (!coord.VehicleMount.IsMounted || car == null)))
+            {
+                failures.Add($"[{stagePrefix}] Missing actor or camera for focus check (driving={driving}, mounted={coord?.VehicleMount?.IsMounted}, car={car}).");
+                onResult?.Invoke(false);
+                yield break;
+            }
+
+            Transform actor = driving ? car.transform : player.transform;
+            Transform camTransform = cam.transform;
+
+            yield return TapKey(_keyboard, Key.M);
+            VerifyFocus(failures, ui, bootstrap.FocusState, $"{stagePrefix} Open TacticalMap (M)", UiScreenState.TacticalMapAndContracts, false, false, 0f);
+
+            Vector3 blockedStartPos = actor.position;
+            Quaternion blockedStartRot = camTransform.rotation;
+            InputSystem.QueueStateEvent(_keyboard, new KeyboardState(Key.W, Key.E, Key.C));
+            InputSystem.QueueDeltaStateEvent(_mouse.delta, new Vector2(180f, 0f));
+            yield return null;
+            if (!_keyboard.wKey.isPressed || !_keyboard.eKey.isPressed || !_keyboard.cKey.isPressed)
+            {
+                failures.Add($"[{stagePrefix}] Conflicting W/E/C input did not arrive while UI focused (driving={driving}).");
+            }
+            float blockedDelta = _mouse.delta.ReadValue().x;
+            yield return new WaitForSecondsRealtime(0.15f);
+            InputSystem.QueueStateEvent(_keyboard, new KeyboardState());
+            yield return null;
+            if (blockedDelta < 100f ||
+                Vector3.Distance(blockedStartPos, actor.position) > 0.01f ||
+                Quaternion.Angle(blockedStartRot, camTransform.rotation) > 0.5f ||
+                coord.VehicleMount.IsMounted != driving ||
+                (!driving && player.IsCrouching))
+            {
+                failures.Add($"[{stagePrefix}] Conflicting input leaked while UI open (driving={driving}, delta={blockedDelta:F1}, moved={Vector3.Distance(blockedStartPos, actor.position):F3}m, angle={Quaternion.Angle(blockedStartRot, camTransform.rotation):F2}deg, mounted={coord.VehicleMount.IsMounted}, crouch={player.IsCrouching}).");
+            }
+
+            yield return TapKey(_keyboard, Key.Escape);
+            VerifyFocus(failures, ui, bootstrap.FocusState, $"{stagePrefix} Close TacticalMap (ESC)", UiScreenState.GameplayHud, false, true, 1f);
+            // Align back to Dynamic Update after TapKey's WaitForFixedUpdate so QueueDeltaStateEvent is sampled on the next Update.
+            yield return null;
+
+            Vector3 recoverStartPos = actor.position;
+            Quaternion recoverStartRot = camTransform.rotation;
+            Vector3 recoverStartCamPos = camTransform.position;
+            InputSystem.QueueStateEvent(_keyboard, driving ? new KeyboardState(Key.W, Key.LeftShift) : new KeyboardState(Key.W));
+            InputSystem.QueueDeltaStateEvent(_mouse.delta, new Vector2(160f, 0f));
+            yield return null;
+            if (!_keyboard.wKey.isPressed || (driving && !_keyboard.leftShiftKey.isPressed))
+            {
+                failures.Add($"[{stagePrefix}] Recovery input did not arrive after closing UI (driving={driving}, W={_keyboard.wKey.isPressed}, Shift={_keyboard.leftShiftKey.isPressed}).");
+            }
+            float recoverDelta = _mouse.delta.ReadValue().x;
+            if (driving)
+            {
+                for (int i = 0; i < 30; i++)
+                {
+                    yield return new WaitForFixedUpdate();
+                }
+            }
+            else
+            {
+                yield return new WaitForSecondsRealtime(0.45f);
+            }
+            InputSystem.QueueStateEvent(_keyboard, new KeyboardState());
+            yield return null;
+            if (Time.timeScale > 0f) yield return new WaitForFixedUpdate();
+
+            float movedMeters = Vector3.ProjectOnPlane(actor.position - recoverStartPos, Vector3.up).magnitude;
+            float camTurnDeg = Quaternion.Angle(recoverStartRot, camTransform.rotation);
+            float camFollowMeters = Vector3.Distance(recoverStartCamPos, camTransform.position);
+            float minMove = driving ? 1.5f : 0.1f;
+            if (recoverDelta < 100f ||
+                movedMeters < minMove ||
+                camFollowMeters < 0.05f ||
+                (!driving && (camTurnDeg < 3f || player.IsCrouching)) ||
+                coord.VehicleMount.IsMounted != driving ||
+                player.enabled == driving ||
+                (driving && (!car.IsPlayerControlled || coord.VehicleMount.CurrentVehicle != car)))
+            {
+                failures.Add($"[{stagePrefix}] Control/camera recovery failed (driving={driving}, delta={recoverDelta:F1}, moved={movedMeters:F2}m, camTurn={camTurnDeg:F2}deg, camFollow={camFollowMeters:F2}m, mounted={coord.VehicleMount.IsMounted}, rigEnabled={player.enabled}, controlled={car?.IsPlayerControlled}).");
+            }
+
+            onResult?.Invoke(failures.Count == beforeCount);
+        }
+
+        private static IEnumerator TapKey(Keyboard kb, Key key, Action sample = null)
         {
             InputSystem.QueueStateEvent(kb, new KeyboardState(key));
             yield return null;
             if (Time.timeScale > 0f) yield return new WaitForFixedUpdate();
+            sample?.Invoke();
             InputSystem.QueueStateEvent(kb, new KeyboardState());
             yield return null;
             if (Time.timeScale > 0f) yield return new WaitForFixedUpdate();
         }
 
-        private static IEnumerator HoldKeysFixedFrames(Keyboard kb, Key[] keys, int fixedFrames)
+        private static IEnumerator HoldKeysFixedFrames(Keyboard kb, Key[] keys, int fixedFrames, Action sample = null)
         {
             InputSystem.QueueStateEvent(kb, new KeyboardState(keys));
             yield return null;
             for (int i = 0; i < fixedFrames; i++)
             {
                 yield return new WaitForFixedUpdate();
+                sample?.Invoke();
             }
             InputSystem.QueueStateEvent(kb, new KeyboardState());
             yield return null;
@@ -1124,7 +1402,158 @@ namespace NeonDistrict.Tests.PlayMode.UI
             return Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
         }
 
-        private static string ResolveCommitSha(string projectRoot)
+        private static void WriteRuntimeProof(
+            string projectRoot,
+            string visualQaDir,
+            bool buildOk,
+            bool bootOk,
+            List<string> failures,
+            bool pawnVisible,
+            bool characterUprightVerified,
+            bool cameraTurnVerified,
+            bool hudCrisp,
+            string playerShotPath,
+            List<string> savedScreenshots,
+            bool exp01Ok,
+            bool exp02Ok,
+            bool exp03Ok,
+            bool exp04Ok,
+            int districtAnchorCount,
+            int trafficCount,
+            int pedestrianCount,
+            int worldTerminalCount,
+            int activePlayerRenderers,
+            float uprightDot,
+            float feetDelta,
+            Vector3 charBoundsSize,
+            float camYawBefore,
+            float camYawAfter,
+            float camYawDeltaDeg,
+            float camForwardAngleDeg,
+            float walkedMeters,
+            bool crouchVerified,
+            int shotsFired,
+            int hitsLanded,
+            bool reloadConserved,
+            bool wantedCleared,
+            float drivenMeters,
+            int hudCrispTextCount,
+            bool worldTerminalOpened,
+            bool f9ToggleVerified,
+            long dirtyBeforeContract,
+            long dirtyAfterContract,
+            long bankBeforeLaunder,
+            long bankAfterLaunder,
+            long bankBeforeTamper,
+            long bankAfterRollback,
+            string tamperLoadStatus,
+            bool f9AllGreen)
+        {
+            var flows = new List<RuntimeProofFlowEntry>
+            {
+                RuntimeProofMerger.CreateFlow(
+                    "EXP-01",
+                    exp01Ok,
+                    "{ \"scene\": \"unloaded\", \"screenState\": \"MainMenu\", \"screenshotsSaved\": 0 }",
+                    $"{{ \"districtAnchors\": {districtAnchorCount}, \"trafficCount\": {trafficCount}, \"pedestrianCount\": {pedestrianCount}, \"worldTerminals\": {worldTerminalCount}, \"playerRenderers\": {activePlayerRenderers}, \"uprightDot\": {RuntimeProofMerger.JsonFloat(uprightDot)}, \"feetDelta\": {RuntimeProofMerger.JsonFloat(feetDelta)}, \"boundsHeight\": {RuntimeProofMerger.JsonFloat(charBoundsSize.y)}, \"boundsWidth\": {RuntimeProofMerger.JsonFloat(charBoundsSize.x)}, \"boundsDepth\": {RuntimeProofMerger.JsonFloat(charBoundsSize.z)}, \"screenshotsSaved\": {savedScreenshots.Count} }}",
+                    $"Cold-started NeonDistrict.unity with {districtAnchorCount} districts, {trafficCount} traffic cars, {pedestrianCount} pedestrians, upright player ({charBoundsSize.x:F2}x{charBoundsSize.y:F2}x{charBoundsSize.z:F2}m, dot={uprightDot:F3}, feetDelta={feetDelta:F3}m), and {savedScreenshots.Count} validated PNGs including {playerShotPath}."),
+                RuntimeProofMerger.CreateFlow(
+                    "EXP-02",
+                    exp02Ok,
+                    $"{{ \"camYawDeg\": {RuntimeProofMerger.JsonFloat(camYawBefore)}, \"walkedMeters\": 0, \"shotsFired\": 0, \"drivenMeters\": 0 }}",
+                    $"{{ \"camYawDeg\": {RuntimeProofMerger.JsonFloat(camYawAfter)}, \"camYawDeltaDeg\": {RuntimeProofMerger.JsonFloat(camYawDeltaDeg)}, \"camForwardAngleDeg\": {RuntimeProofMerger.JsonFloat(camForwardAngleDeg)}, \"walkedMeters\": {RuntimeProofMerger.JsonFloat(walkedMeters)}, \"crouchVerified\": {RuntimeProofMerger.JsonBool(crouchVerified)}, \"shotsFired\": {shotsFired}, \"hitsLanded\": {hitsLanded}, \"reloadConserved\": {RuntimeProofMerger.JsonBool(reloadConserved)}, \"wantedCleared\": {RuntimeProofMerger.JsonBool(wantedCleared)}, \"drivenMeters\": {RuntimeProofMerger.JsonFloat(drivenMeters)} }}",
+                    $"Verified real mouse delta camera turn ({camYawDeltaDeg:F1}deg yaw / {camForwardAngleDeg:F1}deg forward), W-key walk ({walkedMeters:F2}m), C-key crouch/uncrouch, AK-47 aim+fire ({shotsFired} shots, {hitsLanded} hits), R-key reload conservation, wanted escape, and E-key mount + W+Shift driving ({drivenMeters:F2}m)."),
+                RuntimeProofMerger.CreateFlow(
+                    "EXP-03",
+                    exp03Ok,
+                    "{ \"initialState\": \"MainMenu\", \"f9Visible\": false }",
+                    $"{{ \"statesVerified\": 7, \"hudCrisp\": {RuntimeProofMerger.JsonBool(hudCrisp)}, \"hudCrispTextCount\": {hudCrispTextCount}, \"worldTerminalOpened\": {RuntimeProofMerger.JsonBool(worldTerminalOpened)}, \"f9ToggleVerified\": {RuntimeProofMerger.JsonBool(f9ToggleVerified)} }}",
+                    $"Verified MainMenu ESC guard, NewGame->GameplayHud, modern UGUI Chinese HUD ({hudCrispTextCount} crisp dynamic-font texts), all 7 UI/terminal states via real M/Tab/G/B/ESC/E keys with exclusive focus/cursor/timeScale sync, and F9 open/collapse."),
+                RuntimeProofMerger.CreateFlow(
+                    "EXP-04",
+                    exp04Ok,
+                    $"{{ \"dirtyBeforeContract\": {dirtyBeforeContract}, \"bankBeforeLaunder\": {bankBeforeLaunder}, \"bankBeforeTamper\": {bankBeforeTamper} }}",
+                    $"{{ \"dirtyAfterContract\": {dirtyAfterContract}, \"bankAfterLaunder\": {bankAfterLaunder}, \"tamperLoadStatus\": {RuntimeProofMerger.JsonString(tamperLoadStatus)}, \"bankAfterRollback\": {bankAfterRollback}, \"f9AllGreen\": {RuntimeProofMerger.JsonBool(f9AllGreen)} }}",
+                    $"Verified stealth contract settlement (dirty {dirtyBeforeContract}->{dirtyAfterContract}, escrow=0), assault abort cleanup & rep drop, laundering (bank {bankBeforeLaunder}->{bankAfterLaunder}), sedan buy/deploy/repair/redeem, SHA-256 tamper rollback ({tamperLoadStatus}, bank={bankAfterRollback}), and F9 all-green audit.")
+            };
+
+            RuntimeProofMerger.WriteMergedProof(
+                projectRoot,
+                visualQaDir,
+                buildOk,
+                bootOk,
+                failures,
+                pawnVisible,
+                characterUprightVerified,
+                cameraTurnVerified,
+                hudCrisp,
+                playerShotPath,
+                savedScreenshots,
+                flows);
+        }
+    }
+
+    internal sealed class RuntimeProofFlowEntry
+    {
+        public string Id;
+        public bool Ok;
+        public string RawJson;
+    }
+
+    internal static class RuntimeProofMerger
+    {
+        private static readonly string FallbackExecutionId =
+            "unity-playmode-" + DateTime.UtcNow.ToString("yyyyMMddTHHmmssZ", CultureInfo.InvariantCulture);
+
+        [Serializable]
+        private sealed class ExistingPlayerExperience
+        {
+            public bool pawnVisible;
+            public bool characterUprightVerified;
+            public bool cameraTurnVerified;
+            public bool hudCrisp;
+            public string playerShotPath;
+        }
+
+        [Serializable]
+        private sealed class ExistingFlowHeader
+        {
+            public string id;
+            public bool ok;
+        }
+
+        [Serializable]
+        private sealed class ExistingProofHeader
+        {
+            public string commitSha;
+            public string executionId;
+            public bool buildOk;
+            public bool bootOk;
+            public bool ok;
+            public string[] blockingIssues;
+            public string[] screenshots;
+            public ExistingPlayerExperience playerExperience;
+        }
+
+        internal static RuntimeProofFlowEntry CreateFlow(
+            string id,
+            bool ok,
+            string beforeJson,
+            string afterJson,
+            string evidence)
+        {
+            var sb = new StringBuilder(512);
+            sb.Append("{\n");
+            sb.Append("      \"id\": ").Append(JsonString(id)).Append(",\n");
+            sb.Append("      \"ok\": ").Append(JsonBool(ok)).Append(",\n");
+            sb.Append("      \"before\": ").Append(beforeJson).Append(",\n");
+            sb.Append("      \"after\": ").Append(afterJson).Append(",\n");
+            sb.Append("      \"evidence\": ").Append(JsonString(evidence)).Append("\n");
+            sb.Append("    }");
+            return new RuntimeProofFlowEntry { Id = id, Ok = ok, RawJson = sb.ToString() };
+        }
+
+        internal static string ResolveCommitSha(string projectRoot)
         {
             string envSha = Environment.GetEnvironmentVariable("TASKFLOW_CANDIDATE_COMMIT");
             if (!string.IsNullOrWhiteSpace(envSha))
@@ -1192,27 +1621,19 @@ namespace NeonDistrict.Tests.PlayMode.UI
             return "unknown";
         }
 
-        private static string ResolveExecutionId()
+        internal static string ResolveExecutionId()
         {
             string envId = Environment.GetEnvironmentVariable("TASKFLOW_EXECUTION_ID");
-            if (!string.IsNullOrWhiteSpace(envId))
-            {
-                return envId.Trim();
-            }
-            return "unity-playmode-" + DateTime.UtcNow.ToString("yyyyMMddTHHmmssZ", CultureInfo.InvariantCulture);
+            return !string.IsNullOrWhiteSpace(envId) ? envId.Trim() : FallbackExecutionId;
         }
 
-        private static string ResolveTarget()
+        internal static string ResolveTarget()
         {
             string envTarget = Environment.GetEnvironmentVariable("TASKFLOW_TARGET");
-            if (!string.IsNullOrWhiteSpace(envTarget))
-            {
-                return envTarget.Trim();
-            }
-            return RealisticAssetPaths.SceneAssetPath;
+            return !string.IsNullOrWhiteSpace(envTarget) ? envTarget.Trim() : RealisticAssetPaths.SceneAssetPath;
         }
 
-        private static void WriteRuntimeProof(
+        internal static void WriteMergedProof(
             string projectRoot,
             string visualQaDir,
             bool buildOk,
@@ -1224,48 +1645,103 @@ namespace NeonDistrict.Tests.PlayMode.UI
             bool hudCrisp,
             string playerShotPath,
             List<string> savedScreenshots,
-            bool exp01Ok,
-            bool exp02Ok,
-            bool exp03Ok,
-            bool exp04Ok,
-            int districtAnchorCount,
-            int trafficCount,
-            int pedestrianCount,
-            int worldTerminalCount,
-            int activePlayerRenderers,
-            float uprightDot,
-            float feetDelta,
-            Vector3 charBoundsSize,
-            float camYawBefore,
-            float camYawAfter,
-            float camYawDeltaDeg,
-            float camForwardAngleDeg,
-            float walkedMeters,
-            bool crouchVerified,
-            int shotsFired,
-            int hitsLanded,
-            bool reloadConserved,
-            bool wantedCleared,
-            float drivenMeters,
-            int hudCrispTextCount,
-            bool worldTerminalOpened,
-            bool f9ToggleVerified,
-            long dirtyBeforeContract,
-            long dirtyAfterContract,
-            long bankBeforeLaunder,
-            long bankAfterLaunder,
-            long bankBeforeTamper,
-            long bankAfterRollback,
-            string tamperLoadStatus,
-            bool f9AllGreen)
+            List<RuntimeProofFlowEntry> incomingFlows)
         {
             string commitSha = ResolveCommitSha(projectRoot);
             string executionId = ResolveExecutionId();
             string target = ResolveTarget();
-            bool overallOk = buildOk && bootOk && failures.Count == 0
-                && exp01Ok && exp02Ok && exp03Ok && exp04Ok
-                && pawnVisible && characterUprightVerified && cameraTurnVerified && hudCrisp
-                && !string.IsNullOrEmpty(playerShotPath);
+            string proofPath = Path.Combine(visualQaDir, "runtime-proof.json");
+
+            bool mergedBuildOk = buildOk;
+            bool mergedBootOk = bootOk;
+            bool mergedPawnVisible = pawnVisible;
+            bool mergedUpright = characterUprightVerified;
+            bool mergedCameraTurn = cameraTurnVerified;
+            bool mergedHudCrisp = hudCrisp;
+            string mergedPlayerShotPath = playerShotPath ?? string.Empty;
+
+            var mergedIssues = new List<string>();
+            var mergedScreenshots = new List<string>();
+            var flowMap = new Dictionary<string, RuntimeProofFlowEntry>(StringComparer.Ordinal);
+
+            if (File.Exists(proofPath))
+            {
+                try
+                {
+                    string existingJson = File.ReadAllText(proofPath);
+                    var existing = JsonUtility.FromJson<ExistingProofHeader>(existingJson);
+                    if (existing != null &&
+                        string.Equals(existing.commitSha, commitSha, StringComparison.Ordinal) &&
+                        string.Equals(existing.executionId, executionId, StringComparison.Ordinal))
+                    {
+                        mergedBuildOk &= existing.buildOk;
+                        mergedBootOk &= existing.bootOk;
+                        if (existing.playerExperience != null)
+                        {
+                            mergedPawnVisible &= existing.playerExperience.pawnVisible;
+                            mergedUpright &= existing.playerExperience.characterUprightVerified;
+                            mergedCameraTurn &= existing.playerExperience.cameraTurnVerified;
+                            mergedHudCrisp &= existing.playerExperience.hudCrisp;
+                            if (string.IsNullOrEmpty(mergedPlayerShotPath) &&
+                                !string.IsNullOrEmpty(existing.playerExperience.playerShotPath))
+                            {
+                                mergedPlayerShotPath = existing.playerExperience.playerShotPath;
+                            }
+                        }
+                        AppendUnique(mergedIssues, existing.blockingIssues);
+                        AppendUnique(mergedScreenshots, existing.screenshots);
+
+                        foreach (string rawFlow in ExtractFlowObjectJsonList(existingJson))
+                        {
+                            var meta = JsonUtility.FromJson<ExistingFlowHeader>(rawFlow);
+                            if (meta != null && !string.IsNullOrEmpty(meta.id))
+                            {
+                                flowMap[meta.id] = new RuntimeProofFlowEntry
+                                {
+                                    Id = meta.id,
+                                    Ok = meta.ok,
+                                    RawJson = rawFlow
+                                };
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                    // Ignore unreadable or legacy proof files and regenerate cleanly.
+                }
+            }
+
+            AppendUnique(mergedIssues, failures);
+            AppendUnique(mergedScreenshots, savedScreenshots);
+
+            if (incomingFlows != null)
+            {
+                for (int i = 0; i < incomingFlows.Count; i++)
+                {
+                    var entry = incomingFlows[i];
+                    if (entry == null || string.IsNullOrEmpty(entry.Id)) continue;
+                    flowMap[entry.Id] = entry;
+                }
+            }
+
+            var orderedFlows = new List<RuntimeProofFlowEntry>(flowMap.Values);
+            orderedFlows.Sort((a, b) => string.CompareOrdinal(a.Id, b.Id));
+
+            bool allFlowsOk = orderedFlows.Count > 0;
+            for (int i = 0; i < orderedFlows.Count; i++)
+            {
+                if (!orderedFlows[i].Ok)
+                {
+                    allFlowsOk = false;
+                    break;
+                }
+            }
+
+            bool overallOk = mergedBuildOk && mergedBootOk && mergedIssues.Count == 0
+                && allFlowsOk
+                && mergedPawnVisible && mergedUpright && mergedCameraTurn && mergedHudCrisp
+                && !string.IsNullOrEmpty(mergedPlayerShotPath);
 
             var sb = new StringBuilder(4096);
             sb.Append("{\n");
@@ -1275,115 +1751,166 @@ namespace NeonDistrict.Tests.PlayMode.UI
             sb.Append("  \"commitSha\": ").Append(JsonString(commitSha)).Append(",\n");
             sb.Append("  \"executionId\": ").Append(JsonString(executionId)).Append(",\n");
             sb.Append("  \"generatedAt\": ").Append(JsonString(DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture))).Append(",\n");
-            sb.Append("  \"buildOk\": ").Append(JsonBool(buildOk)).Append(",\n");
-            sb.Append("  \"bootOk\": ").Append(JsonBool(bootOk)).Append(",\n");
+            sb.Append("  \"buildOk\": ").Append(JsonBool(mergedBuildOk)).Append(",\n");
+            sb.Append("  \"bootOk\": ").Append(JsonBool(mergedBootOk)).Append(",\n");
             sb.Append("  \"ok\": ").Append(JsonBool(overallOk)).Append(",\n");
 
             sb.Append("  \"blockingIssues\": [");
-            for (int i = 0; i < failures.Count; i++)
+            for (int i = 0; i < mergedIssues.Count; i++)
             {
                 if (i > 0) sb.Append(", ");
-                sb.Append(JsonString(failures[i]));
+                sb.Append(JsonString(mergedIssues[i]));
             }
             sb.Append("],\n");
 
             sb.Append("  \"playerExperience\": {\n");
-            sb.Append("    \"pawnVisible\": ").Append(JsonBool(pawnVisible)).Append(",\n");
-            sb.Append("    \"characterUprightVerified\": ").Append(JsonBool(characterUprightVerified)).Append(",\n");
-            sb.Append("    \"cameraTurnVerified\": ").Append(JsonBool(cameraTurnVerified)).Append(",\n");
-            sb.Append("    \"hudCrisp\": ").Append(JsonBool(hudCrisp)).Append(",\n");
-            sb.Append("    \"playerShotPath\": ").Append(JsonString(playerShotPath)).Append("\n");
+            sb.Append("    \"pawnVisible\": ").Append(JsonBool(mergedPawnVisible)).Append(",\n");
+            sb.Append("    \"characterUprightVerified\": ").Append(JsonBool(mergedUpright)).Append(",\n");
+            sb.Append("    \"cameraTurnVerified\": ").Append(JsonBool(mergedCameraTurn)).Append(",\n");
+            sb.Append("    \"hudCrisp\": ").Append(JsonBool(mergedHudCrisp)).Append(",\n");
+            sb.Append("    \"playerShotPath\": ").Append(JsonString(mergedPlayerShotPath)).Append("\n");
             sb.Append("  },\n");
 
             sb.Append("  \"screenshots\": [");
-            for (int i = 0; i < savedScreenshots.Count; i++)
+            for (int i = 0; i < mergedScreenshots.Count; i++)
             {
                 if (i > 0) sb.Append(", ");
-                sb.Append(JsonString(savedScreenshots[i]));
+                sb.Append(JsonString(mergedScreenshots[i]));
             }
             sb.Append("],\n");
 
+            // Keep flows as the final array so VisualProofWriter.RunFinished can append EXP-06 safely.
             sb.Append("  \"flows\": [\n");
-            // EXP-01
-            sb.Append("    {\n");
-            sb.Append("      \"id\": \"EXP-01\",\n");
-            sb.Append("      \"ok\": ").Append(JsonBool(exp01Ok)).Append(",\n");
-            sb.Append("      \"before\": { \"scene\": \"unloaded\", \"screenState\": \"MainMenu\", \"screenshotsSaved\": 0 },\n");
-            sb.Append("      \"after\": { \"districtAnchors\": ").Append(districtAnchorCount)
-              .Append(", \"trafficCount\": ").Append(trafficCount)
-              .Append(", \"pedestrianCount\": ").Append(pedestrianCount)
-              .Append(", \"worldTerminals\": ").Append(worldTerminalCount)
-              .Append(", \"playerRenderers\": ").Append(activePlayerRenderers)
-              .Append(", \"uprightDot\": ").Append(JsonFloat(uprightDot))
-              .Append(", \"feetDelta\": ").Append(JsonFloat(feetDelta))
-              .Append(", \"boundsHeight\": ").Append(JsonFloat(charBoundsSize.y))
-              .Append(", \"boundsWidth\": ").Append(JsonFloat(charBoundsSize.x))
-              .Append(", \"boundsDepth\": ").Append(JsonFloat(charBoundsSize.z))
-              .Append(", \"screenshotsSaved\": ").Append(savedScreenshots.Count).Append(" },\n");
-            sb.Append("      \"evidence\": ").Append(JsonString($"Cold-started NeonDistrict.unity with {districtAnchorCount} districts, {trafficCount} traffic cars, {pedestrianCount} pedestrians, upright player ({charBoundsSize.x:F2}x{charBoundsSize.y:F2}x{charBoundsSize.z:F2}m, dot={uprightDot:F3}, feetDelta={feetDelta:F3}m), and {savedScreenshots.Count} validated PNGs including {playerShotPath}.")).Append("\n");
-            sb.Append("    },\n");
-
-            // EXP-02
-            sb.Append("    {\n");
-            sb.Append("      \"id\": \"EXP-02\",\n");
-            sb.Append("      \"ok\": ").Append(JsonBool(exp02Ok)).Append(",\n");
-            sb.Append("      \"before\": { \"camYawDeg\": ").Append(JsonFloat(camYawBefore))
-              .Append(", \"walkedMeters\": 0, \"shotsFired\": 0, \"drivenMeters\": 0 },\n");
-            sb.Append("      \"after\": { \"camYawDeg\": ").Append(JsonFloat(camYawAfter))
-              .Append(", \"camYawDeltaDeg\": ").Append(JsonFloat(camYawDeltaDeg))
-              .Append(", \"camForwardAngleDeg\": ").Append(JsonFloat(camForwardAngleDeg))
-              .Append(", \"walkedMeters\": ").Append(JsonFloat(walkedMeters))
-              .Append(", \"crouchVerified\": ").Append(JsonBool(crouchVerified))
-              .Append(", \"shotsFired\": ").Append(shotsFired)
-              .Append(", \"hitsLanded\": ").Append(hitsLanded)
-              .Append(", \"reloadConserved\": ").Append(JsonBool(reloadConserved))
-              .Append(", \"wantedCleared\": ").Append(JsonBool(wantedCleared))
-              .Append(", \"drivenMeters\": ").Append(JsonFloat(drivenMeters)).Append(" },\n");
-            sb.Append("      \"evidence\": ").Append(JsonString($"Verified real mouse delta camera turn ({camYawDeltaDeg:F1}deg yaw / {camForwardAngleDeg:F1}deg forward), W-key walk ({walkedMeters:F2}m), C-key crouch/uncrouch, AK-47 aim+fire ({shotsFired} shots, {hitsLanded} hits), R-key reload conservation, wanted escape, and E-key mount + W+Shift driving ({drivenMeters:F2}m).")).Append("\n");
-            sb.Append("    },\n");
-
-            // EXP-03
-            sb.Append("    {\n");
-            sb.Append("      \"id\": \"EXP-03\",\n");
-            sb.Append("      \"ok\": ").Append(JsonBool(exp03Ok)).Append(",\n");
-            sb.Append("      \"before\": { \"initialState\": \"MainMenu\", \"f9Visible\": false },\n");
-            sb.Append("      \"after\": { \"statesVerified\": 7, \"hudCrisp\": ").Append(JsonBool(hudCrisp))
-              .Append(", \"hudCrispTextCount\": ").Append(hudCrispTextCount)
-              .Append(", \"worldTerminalOpened\": ").Append(JsonBool(worldTerminalOpened))
-              .Append(", \"f9ToggleVerified\": ").Append(JsonBool(f9ToggleVerified)).Append(" },\n");
-            sb.Append("      \"evidence\": ").Append(JsonString($"Verified MainMenu ESC guard, NewGame->GameplayHud, modern UGUI Chinese HUD ({hudCrispTextCount} crisp dynamic-font texts), all 7 UI/terminal states via real M/Tab/G/B/ESC/E keys with exclusive focus/cursor/timeScale sync, and F9 open/collapse.")).Append("\n");
-            sb.Append("    },\n");
-
-            // EXP-04
-            sb.Append("    {\n");
-            sb.Append("      \"id\": \"EXP-04\",\n");
-            sb.Append("      \"ok\": ").Append(JsonBool(exp04Ok)).Append(",\n");
-            sb.Append("      \"before\": { \"dirtyBeforeContract\": ").Append(dirtyBeforeContract)
-              .Append(", \"bankBeforeLaunder\": ").Append(bankBeforeLaunder)
-              .Append(", \"bankBeforeTamper\": ").Append(bankBeforeTamper).Append(" },\n");
-            sb.Append("      \"after\": { \"dirtyAfterContract\": ").Append(dirtyAfterContract)
-              .Append(", \"bankAfterLaunder\": ").Append(bankAfterLaunder)
-              .Append(", \"tamperLoadStatus\": ").Append(JsonString(tamperLoadStatus))
-              .Append(", \"bankAfterRollback\": ").Append(bankAfterRollback)
-              .Append(", \"f9AllGreen\": ").Append(JsonBool(f9AllGreen)).Append(" },\n");
-            sb.Append("      \"evidence\": ").Append(JsonString($"Verified stealth contract settlement (dirty {dirtyBeforeContract}->{dirtyAfterContract}, escrow=0), assault abort cleanup & rep drop, laundering (bank {bankBeforeLaunder}->{bankAfterLaunder}), sedan buy/deploy/repair/redeem, SHA-256 tamper rollback ({tamperLoadStatus}, bank={bankAfterRollback}), and F9 all-green audit.")).Append("\n");
-            sb.Append("    }\n");
+            for (int i = 0; i < orderedFlows.Count; i++)
+            {
+                sb.Append("    ").Append(orderedFlows[i].RawJson);
+                sb.Append(i < orderedFlows.Count - 1 ? ",\n" : "\n");
+            }
             sb.Append("  ]\n");
             sb.Append("}\n");
 
-            string proofPath = Path.Combine(visualQaDir, "runtime-proof.json");
             File.WriteAllText(proofPath, sb.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
         }
 
-        private static string JsonBool(bool value) => value ? "true" : "false";
-
-        private static string JsonFloat(float value)
+        private static void AppendUnique(List<string> target, IEnumerable<string> items)
         {
-            if (float.IsNaN(value) || float.IsInfinity(value)) return "0";
+            if (items == null) return;
+            foreach (string item in items)
+            {
+                if (!string.IsNullOrEmpty(item) && !target.Contains(item))
+                {
+                    target.Add(item);
+                }
+            }
+        }
+
+        private static List<string> ExtractFlowObjectJsonList(string json)
+        {
+            var result = new List<string>();
+            if (string.IsNullOrEmpty(json)) return result;
+
+            int depth = 0;
+            bool inString = false;
+            bool escaped = false;
+            int arrayStart = -1;
+
+            for (int i = 0; i < json.Length; i++)
+            {
+                char c = json[i];
+                if (inString)
+                {
+                    if (escaped) { escaped = false; continue; }
+                    if (c == '\\') { escaped = true; continue; }
+                    if (c == '"') { inString = false; }
+                    continue;
+                }
+
+                if (c == '"')
+                {
+                    if (depth == 1 && i + 7 <= json.Length &&
+                        string.CompareOrdinal(json, i, "\"flows\"", 0, 7) == 0)
+                    {
+                        int cursor = i + 7;
+                        while (cursor < json.Length && char.IsWhiteSpace(json[cursor])) cursor++;
+                        if (cursor < json.Length && json[cursor] == ':')
+                        {
+                            cursor++;
+                            while (cursor < json.Length && char.IsWhiteSpace(json[cursor])) cursor++;
+                            if (cursor < json.Length && json[cursor] == '[')
+                            {
+                                arrayStart = cursor + 1;
+                                break;
+                            }
+                        }
+                    }
+                    inString = true;
+                    continue;
+                }
+
+                if (c == '{' || c == '[') depth++;
+                else if (c == '}' || c == ']') depth--;
+            }
+
+            if (arrayStart < 0) return result;
+
+            int objDepth = 0;
+            int objStart = -1;
+            inString = false;
+            escaped = false;
+
+            for (int i = arrayStart; i < json.Length; i++)
+            {
+                char c = json[i];
+                if (inString)
+                {
+                    if (escaped) { escaped = false; continue; }
+                    if (c == '\\') { escaped = true; continue; }
+                    if (c == '"') { inString = false; }
+                    continue;
+                }
+
+                if (c == '"')
+                {
+                    inString = true;
+                    continue;
+                }
+
+                if (objDepth == 0)
+                {
+                    if (c == ']') break;
+                    if (c == '{')
+                    {
+                        objStart = i;
+                        objDepth = 1;
+                    }
+                }
+                else
+                {
+                    if (c == '{') objDepth++;
+                    else if (c == '}')
+                    {
+                        objDepth--;
+                        if (objDepth == 0 && objStart >= 0)
+                        {
+                            result.Add(json.Substring(objStart, i - objStart + 1).Trim());
+                            objStart = -1;
+                        }
+                    }
+                }
+            }
+
+            return result;
+        }
+
+        internal static string JsonBool(bool value) => value ? "true" : "false";
+
+        internal static string JsonFloat(double value)
+        {
+            if (double.IsNaN(value) || double.IsInfinity(value)) return "0";
             return Math.Round(value, 4).ToString(CultureInfo.InvariantCulture);
         }
 
-        private static string JsonString(string value)
+        internal static string JsonString(string value)
         {
             if (value == null) return "null";
             var sb = new StringBuilder(value.Length + 8);

@@ -95,6 +95,8 @@ namespace NeonDistrict.UI.Screens
         public void BindSession(GameDomainSession session)
         {
             _session = session;
+            _lastRequestSignature = _lastRequestKey = string.Empty;
+            LastOperationWasReplay = false;
             if (_built)
             {
                 RebuildCatalogViews();
@@ -459,7 +461,7 @@ namespace NeonDistrict.UI.Screens
             hl.childForceExpandWidth = true;
 
             var title = ChineseUiStyleFactory.CreateText("Title", header.transform, "动态黑市军械库与势力声望  //  实时折扣与配装切换", 22, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft, FontStyle.Bold);
-            title.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
+            title.GetComponent<LayoutElement>().flexibleWidth = 1f;
 
             _payCashButton = ChineseUiStyleFactory.CreateButton("Btn_ArmoryPayCash", header.transform, "现金", () => SetPaymentAccount(AccountType.Cash), ChineseUiStyleFactory.ButtonAccent, 14, 36f);
             _payCashButton.GetComponent<LayoutElement>().preferredWidth = 80f;
@@ -472,10 +474,10 @@ namespace NeonDistrict.UI.Screens
             closeBtn.GetComponent<LayoutElement>().preferredWidth = 170f;
 
             _headerSummaryText = ChineseUiStyleFactory.CreateText("HeaderSummary", modal, string.Empty, 15, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft);
-            _headerSummaryText.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
+            _headerSummaryText.GetComponent<LayoutElement>().minHeight = 24f;
 
             _alertRestrictionBannerText = ChineseUiStyleFactory.CreateText("AlertRestrictionBanner", modal, string.Empty, 13, ChineseUiStyleFactory.AccentEmerald, TextAnchor.MiddleLeft, FontStyle.Bold);
-            _alertRestrictionBannerText.gameObject.AddComponent<LayoutElement>().minHeight = 20f;
+            _alertRestrictionBannerText.GetComponent<LayoutElement>().minHeight = 20f;
 
             var body = new GameObject("Body", typeof(RectTransform), typeof(HorizontalLayoutGroup));
             body.transform.SetParent(modal, false);
@@ -489,42 +491,35 @@ namespace NeonDistrict.UI.Screens
 
             // Left: Factions & Armor
             var leftCol = ChineseUiStyleFactory.CreatePanel("FactionsAndArmorCol", body.transform, ChineseUiStyleFactory.PanelCardBg, ChineseUiStyleFactory.BorderSubtle);
-            leftCol.gameObject.AddComponent<LayoutElement>().flexibleWidth = 0.42f;
+            var leftColSize = leftCol.gameObject.AddComponent<LayoutElement>();
+            leftColSize.preferredWidth = 0f;
+            leftColSize.flexibleWidth = 0.42f;
             ChineseUiStyleFactory.AddVerticalLayout(leftCol.gameObject, 14, 10f);
 
             var facTitle = ChineseUiStyleFactory.CreateText("FactionsTitle", leftCol, "势力声望与黑市供货渠道", 17, ChineseUiStyleFactory.AccentAmber, TextAnchor.MiddleLeft, FontStyle.Bold);
-            facTitle.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
+            facTitle.GetComponent<LayoutElement>().minHeight = 24f;
 
-            var facList = new GameObject("FactionsList", typeof(RectTransform));
-            facList.transform.SetParent(leftCol, false);
-            ChineseUiStyleFactory.AddVerticalLayout(facList, 0, 8f);
-            _factionsRoot = facList.transform;
+            _factionsRoot = ChineseUiStyleFactory.CreateScrollList("FactionsList", leftCol, 4, 8f);
 
             var armorTitle = ChineseUiStyleFactory.CreateText("ArmorTitle", leftCol, "战术防弹护甲补给", 17, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft, FontStyle.Bold);
-            armorTitle.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
+            armorTitle.GetComponent<LayoutElement>().minHeight = 24f;
 
-            var armorList = new GameObject("ArmorList", typeof(RectTransform));
-            armorList.transform.SetParent(leftCol, false);
-            armorList.AddComponent<LayoutElement>().flexibleHeight = 1f;
-            ChineseUiStyleFactory.AddVerticalLayout(armorList, 0, 8f);
-            _armorsRoot = armorList.transform;
+            _armorsRoot = ChineseUiStyleFactory.CreateScrollList("ArmorList", leftCol, 4, 8f);
 
             // Right: Weapons & Ammo
             var rightCol = ChineseUiStyleFactory.CreatePanel("WeaponsCol", body.transform, ChineseUiStyleFactory.PanelCardBg, ChineseUiStyleFactory.BorderSubtle);
-            rightCol.gameObject.AddComponent<LayoutElement>().flexibleWidth = 0.58f;
+            var rightColSize = rightCol.gameObject.AddComponent<LayoutElement>();
+            rightColSize.preferredWidth = 0f;
+            rightColSize.flexibleWidth = 0.58f;
             ChineseUiStyleFactory.AddVerticalLayout(rightCol.gameObject, 14, 10f);
 
             var wpnTitle = ChineseUiStyleFactory.CreateText("WeaponsTitle", rightCol, "军械配装：步枪 / 手枪 / 近战与弹药", 17, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft, FontStyle.Bold);
-            wpnTitle.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
+            wpnTitle.GetComponent<LayoutElement>().minHeight = 24f;
 
-            var wpnList = new GameObject("WeaponsList", typeof(RectTransform));
-            wpnList.transform.SetParent(rightCol, false);
-            wpnList.AddComponent<LayoutElement>().flexibleHeight = 1f;
-            ChineseUiStyleFactory.AddVerticalLayout(wpnList, 0, 10f);
-            _weaponsRoot = wpnList.transform;
+            _weaponsRoot = ChineseUiStyleFactory.CreateScrollList("WeaponsList", rightCol, 4, 10f);
 
             _statusText = ChineseUiStyleFactory.CreateText("ArmoryStatus", modal, "切换供货势力可实时预览声望折扣与黑市物价。", 14, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft);
-            _statusText.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
+            _statusText.GetComponent<LayoutElement>().minHeight = 24f;
         }
 
         private void RebuildCatalogViews()
@@ -552,7 +547,7 @@ namespace NeonDistrict.UI.Screens
                 hl.childForceExpandWidth = true;
 
                 var info = ChineseUiStyleFactory.CreateText("Info", card, factions[i].DisplayName, 13, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft);
-                info.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
+                info.GetComponent<LayoutElement>().flexibleWidth = 1f;
 
                 var btn = ChineseUiStyleFactory.CreateButton($"Btn_Faction_{fid}", card, "选用渠道", () => SelectFaction(fid), ChineseUiStyleFactory.ButtonNormal, 13, 34f);
                 btn.GetComponent<LayoutElement>().preferredWidth = 96f;
@@ -569,10 +564,10 @@ namespace NeonDistrict.UI.Screens
                 ChineseUiStyleFactory.AddVerticalLayout(card.gameObject, 12, 6f);
 
                 var title = ChineseUiStyleFactory.CreateText("Title", card, weapons[i].DisplayName, 16, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft, FontStyle.Bold);
-                title.gameObject.AddComponent<LayoutElement>().minHeight = 22f;
+                title.GetComponent<LayoutElement>().minHeight = 22f;
 
                 var stats = ChineseUiStyleFactory.CreateText("Stats", card, string.Empty, 13, ChineseUiStyleFactory.TextSecondary, TextAnchor.MiddleLeft);
-                stats.gameObject.AddComponent<LayoutElement>().minHeight = 20f;
+                stats.GetComponent<LayoutElement>().minHeight = 20f;
 
                 var btnRow = new GameObject("Buttons", typeof(RectTransform), typeof(HorizontalLayoutGroup));
                 btnRow.transform.SetParent(card, false);
@@ -617,12 +612,12 @@ namespace NeonDistrict.UI.Screens
                 ChineseUiStyleFactory.AddVerticalLayout(left, 0, 2f);
 
                 var title = ChineseUiStyleFactory.CreateText("Title", left.transform, armors[i].DisplayName, 14, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft, FontStyle.Bold);
-                title.gameObject.AddComponent<LayoutElement>().minHeight = 20f;
+                title.GetComponent<LayoutElement>().minHeight = 20f;
                 var price = ChineseUiStyleFactory.CreateText("Price", left.transform, string.Empty, 13, ChineseUiStyleFactory.AccentAmber, TextAnchor.MiddleLeft);
-                price.gameObject.AddComponent<LayoutElement>().minHeight = 18f;
+                price.GetComponent<LayoutElement>().minHeight = 18f;
 
                 var buyBtn = ChineseUiStyleFactory.CreateButton($"Btn_BuyArmor_{aid}", card, "购买护甲", () => PurchaseArmor(aid), ChineseUiStyleFactory.ButtonAccent, 14, 34f);
-                buyBtn.GetComponent<LayoutElement>().preferredWidth = 104f;
+                buyBtn.GetComponent<LayoutElement>().minWidth = 132f;
 
                 _armorRows.Add(new ArmorRowView { ArmorId = aid, TitleText = title, PriceText = price, BuyButton = buyBtn });
             }
@@ -706,7 +701,9 @@ namespace NeonDistrict.UI.Screens
             if (parent == null) return;
             for (int i = parent.childCount - 1; i >= 0; i--)
             {
-                Destroy(parent.GetChild(i).gameObject);
+                var oldRow = parent.GetChild(i).gameObject;
+                oldRow.SetActive(false);
+                Destroy(oldRow);
             }
         }
 

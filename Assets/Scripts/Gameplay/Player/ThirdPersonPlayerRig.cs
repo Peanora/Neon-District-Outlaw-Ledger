@@ -2,9 +2,7 @@ using System;
 using NeonDistrict.Gameplay.Core;
 using NeonDistrict.World;
 using UnityEngine;
-using UnityEngine.Animations;
 using UnityEngine.InputSystem;
-using UnityEngine.Playables;
 
 namespace NeonDistrict.Gameplay.Player
 {
@@ -38,12 +36,7 @@ namespace NeonDistrict.Gameplay.Player
         private RuntimeFocusState _focusState;
         private UrbanAudioController _audioController;
         private Transform _visualRoot;
-        private Animator _animator;
-
-        private PlayableGraph _playableGraph;
-        private AnimationMixerPlayable _locomotionMixer;
-        private bool _hasPlayableGraph;
-        private int _clipCount;
+        public HumanoidRuntimeAnimationDriver AnimationDriver { get; private set; }
 
         // Input latches (sampled in Update, consumed in FixedUpdate per G3D-13)
         private Vector2 _moveInput;
@@ -57,6 +50,8 @@ namespace NeonDistrict.Gameplay.Player
         private float _yaw;
         private float _pitch = 14f;
         private float _footstepDistance;
+        private float _stridePhase;
+        internal float LegSwing => Mathf.Clamp01(CurrentSpeed / Mathf.Max(.1f, walkSpeed)) * Mathf.Sin(_stridePhase) * 26f;
         private Vector3 _cameraVel;
         private float _currentCamDist;
 
@@ -75,6 +70,20 @@ namespace NeonDistrict.Gameplay.Player
         public float FeetWorldY => _controller != null ? transform.position.y + _controller.center.y - _controller.height * 0.5f : transform.position.y;
         public float GroundWorldY { get; private set; }
         public int InteractCount { get; private set; }
+
+        public bool SetDriving(bool driving) => AnimationDriver && AnimationDriver.SetDriving(driving);
+
+        internal void ResetFootMotion()
+        {
+            ClearFootInput();
+            _velocity = _cameraVel = Vector3.zero;
+            _footstepDistance = 0f;
+            _stridePhase = 0f;
+        }
+
+        private bool CanControlOnFoot =>
+            (!AnimationDriver || !AnimationDriver.IsDriving) &&
+            (_focusState == null || _focusState.IsGameplayInputEnabled);
 
         public void Initialize(
             RealisticAssetCatalog catalog,
@@ -113,7 +122,7 @@ namespace NeonDistrict.Gameplay.Player
             if (existingVisual != null)
             {
                 _visualRoot = existingVisual;
-                _animator = _visualRoot.GetComponentInChildren<Animator>();
+                SetupDriver(catalog);
                 return;
             }
 
@@ -130,12 +139,6 @@ namespace NeonDistrict.Gameplay.Player
                 model.transform.localPosition = Vector3.zero;
                 model.transform.localRotation = Quaternion.identity;
 
-                // Disable any internal colliders so they never fight CharacterController or camera SphereCast
-                foreach (var col in model.GetComponentsInChildren<Collider>(true))
-                {
-                    col.enabled = false;
-                }
-
                 // G3D-01: Calibrate upright scale (~1.78m) and seat feet cleanly on local y = 0
                 var bounds = NeonDistrictWorldBuilder.ComputeCombinedBounds(model);
                 if (bounds.size.y > 0.01f)
@@ -150,73 +153,44 @@ namespace NeonDistrict.Gameplay.Player
                     }
                 }
 
-                _animator = model.GetComponentInChildren<Animator>();
-                if (_animator == null)
-                {
-                    _animator = model.AddComponent<Animator>();
-                }
-                _animator.applyRootMotion = false;
-                if (_animator.avatar == null && catalog.locomotionAvatar != null)
-                {
-                    _animator.avatar = catalog.locomotionAvatar;
-                }
-
-                SetupPlayableGraph(catalog);
+                SetupDriver(catalog);
             }
         }
 
-        private void SetupPlayableGraph(RealisticAssetCatalog catalog)
+        private void SetupDriver(RealisticAssetCatalog catalog)
         {
-            if (_animator == null || catalog == null) return;
-
-            AnimationClip[] clips =
+            // Both scene and instantiated models follow the vehicle while mounted.
+            // Only the root CharacterController should participate in collisions.
+            foreach (var collider in _visualRoot.GetComponentsInChildren<Collider>(true))
+                collider.enabled = false;
+            AnimationDriver = GetComponent<HumanoidRuntimeAnimationDriver>() ??
+                gameObject.AddComponent<HumanoidRuntimeAnimationDriver>();
+            var animator = HumanoidRuntimeAnimationDriver.ConfigureModel(_visualRoot.gameObject, catalog);
+            var stance = _visualRoot.GetComponent<HumanoidStanceCorrection>();
+            if (animator.isHuman && !stance)
             {
-                catalog.idleClip,
-                catalog.walkClip ?? catalog.idleClip,
-                catalog.runClip ?? catalog.walkClip ?? catalog.idleClip,
-                catalog.jumpClip ?? catalog.inAirClip ?? catalog.idleClip,
-                catalog.crouchIdleClip ?? catalog.idleClip,
-                catalog.crouchWalkClip ?? catalog.crouchIdleClip ?? catalog.walkClip ?? catalog.idleClip
-            };
-
-            bool anyClip = false;
-            foreach (var c in clips)
-            {
-                if (c != null)
-                {
-                    anyClip = true;
-                    break;
-                }
+                stance = _visualRoot.gameObject.AddComponent<HumanoidStanceCorrection>();
+                stance.Bind(this, animator);
             }
-            if (!anyClip) return;
-
-            _playableGraph = PlayableGraph.Create("PlayerLocomotionGraph");
-            _playableGraph.SetTimeUpdateMode(DirectorUpdateMode.GameTime);
-            _clipCount = clips.Length;
-            _locomotionMixer = AnimationMixerPlayable.Create(_playableGraph, _clipCount);
-
-            for (int i = 0; i < _clipCount; i++)
-            {
-                if (clips[i] == null) continue;
-                var clipPlayable = AnimationClipPlayable.Create(_playableGraph, clips[i]);
-                clipPlayable.SetApplyFootIK(true);
-                _playableGraph.Connect(clipPlayable, 0, _locomotionMixer, i);
-                _locomotionMixer.SetInputWeight(i, i == 0 ? 1f : 0f);
-            }
-
-            var output = AnimationPlayableOutput.Create(_playableGraph, "AnimatorOutput", _animator);
-            output.SetSourcePlayable(_locomotionMixer);
-            _playableGraph.Play();
-            _hasPlayableGraph = true;
+            AnimationDriver.Initialize(_visualRoot, catalog);
+            if (stance) stance.CorrectPose();
         }
+
+        private void ClearFootInput()
+        {
+            _moveInput = Vector2.zero;
+            _sprintHeld = _aimHeld = _jumpQueued = _crouchToggleQueued = false;
+            IsSprinting = false;
+            CurrentSpeed = 0f;
+        }
+
+        private void OnDisable() => ResetFootMotion();
 
         private void Update()
         {
-            if (_focusState != null && !_focusState.IsGameplayInputEnabled)
+            if (!CanControlOnFoot)
             {
-                _moveInput = Vector2.zero;
-                _sprintHeld = false;
-                _aimHeld = false;
+                ClearFootInput();
                 return;
             }
 
@@ -240,6 +214,7 @@ namespace NeonDistrict.Gameplay.Player
                     InteractCount++;
                     _audioController?.PlayInteract();
                     OnInteractPressed?.Invoke();
+                    if (!isActiveAndEnabled || !CanControlOnFoot) return;
                 }
             }
             else
@@ -268,7 +243,7 @@ namespace NeonDistrict.Gameplay.Player
         private void FixedUpdate()
         {
             if (_controller == null || !_controller.enabled) return;
-            if (_focusState != null && !_focusState.IsGameplayInputEnabled) return;
+            if (!CanControlOnFoot) return;
 
             float dt = Time.fixedDeltaTime;
             if (dt <= 0f) return;
@@ -322,7 +297,7 @@ namespace NeonDistrict.Gameplay.Player
                 if (faceDir.sqrMagnitude > 0.001f)
                 {
                     Quaternion targetRot = Quaternion.LookRotation(faceDir.normalized, Vector3.up);
-                    _visualRoot.rotation = Quaternion.Slerp(_visualRoot.rotation, targetRot, Mathf.Clamp01(turnSmoothSpeed * dt));
+                    _visualRoot.rotation = Quaternion.Slerp(_visualRoot.rotation, targetRot, 1f - Mathf.Exp(-turnSmoothSpeed * dt));
                 }
             }
 
@@ -330,6 +305,7 @@ namespace NeonDistrict.Gameplay.Player
             {
                 _footstepDistance += movedDist;
                 float stride = IsSprinting ? 2.05f : (IsCrouching ? 1.25f : 1.55f);
+                _stridePhase = Mathf.Repeat(_stridePhase + Mathf.PI * movedDist / stride, 2f * Mathf.PI);
                 if (_footstepDistance >= stride)
                 {
                     _footstepDistance = 0f;
@@ -337,13 +313,13 @@ namespace NeonDistrict.Gameplay.Player
                 }
             }
 
-            UpdateAnimationWeights(dt);
+            UpdateLocomotion();
             SampleGroundHeight();
         }
 
         private void LateUpdate()
         {
-            if (_followCamera == null) return;
+            if (_followCamera == null || !CanControlOnFoot) return;
             UpdateFollowCamera(Time.deltaTime, immediate: false);
         }
 
@@ -413,7 +389,8 @@ namespace NeonDistrict.Gameplay.Player
             }
 
             Vector3 lookTarget = pivot + camRot * new Vector3(rightOffset * 0.5f, 0f, 12f);
-            _followCamera.transform.LookAt(lookTarget, Vector3.up);
+            // Position already damps the orbit. A second time filter delays mouse input at high frame rates.
+            _followCamera.transform.rotation = Quaternion.LookRotation(lookTarget - _followCamera.transform.position, Vector3.up);
             _currentCamDist = Vector3.Distance(pivot, _followCamera.transform.position);
         }
 
@@ -454,35 +431,15 @@ namespace NeonDistrict.Gameplay.Player
             }
         }
 
-        private void UpdateAnimationWeights(float dt)
+        private void UpdateLocomotion()
         {
-            if (!_hasPlayableGraph || !_playableGraph.IsValid()) return;
-
-            int activeIndex = 0; // Idle
-            if (!IsGrounded)
-            {
-                activeIndex = 3; // Jump/InAir
-            }
-            else if (IsCrouching)
-            {
-                activeIndex = CurrentSpeed > 0.2f ? 5 : 4;
-            }
-            else if (CurrentSpeed > 5.5f)
-            {
-                activeIndex = 2; // Run
-            }
-            else if (CurrentSpeed > 0.25f)
-            {
-                activeIndex = 1; // Walk
-            }
-
-            float blendSpeed = 10f * dt;
-            for (int i = 0; i < _clipCount; i++)
-            {
-                float current = _locomotionMixer.GetInputWeight(i);
-                float target = i == activeIndex ? 1f : 0f;
-                _locomotionMixer.SetInputWeight(i, Mathf.MoveTowards(current, target, blendSpeed));
-            }
+            if (!AnimationDriver || AnimationDriver.IsDriving) return;
+            string action = !IsGrounded ? "Jump" :
+                IsCrouching ? (CurrentSpeed > 0.2f ? "CrouchWalk" : "CrouchIdle") :
+                CurrentSpeed > 5.5f ? "Run" :
+                CurrentSpeed > 0.25f ? "Walk" :
+                _aimHeld ? "RifleAimIdle" : "Idle";
+            AnimationDriver.SetLocomotion(action);
         }
 
         private static Vector3 SanitizeVector3(Vector3 v)
@@ -492,14 +449,48 @@ namespace NeonDistrict.Gameplay.Player
             if (float.IsNaN(v.z) || float.IsInfinity(v.z)) v.z = 0f;
             return v;
         }
+    }
 
-        private void OnDestroy()
+    // Run immediately after HumanoidRuntimeAnimationDriver's manual graph evaluation.
+    [DefaultExecutionOrder(210)]
+    internal sealed class HumanoidStanceCorrection : MonoBehaviour
+    {
+        private ThirdPersonPlayerRig _rig;
+        private Transform _hips;
+        private readonly Transform[] _legs = new Transform[6];
+        private readonly Quaternion[] _rest = new Quaternion[6];
+
+        internal void Bind(ThirdPersonPlayerRig rig, Animator animator)
         {
-            if (_hasPlayableGraph && _playableGraph.IsValid())
+            _rig = rig;
+            _hips = animator.GetBoneTransform(HumanBodyBones.Hips);
+            // Upper legs, lower legs and feet are consecutive left/right pairs.
+            for (int i = 0; i < _legs.Length; i++)
             {
-                _playableGraph.Destroy();
-                _hasPlayableGraph = false;
+                _legs[i] = animator.GetBoneTransform((HumanBodyBones)((int)HumanBodyBones.LeftUpperLeg + i));
+                _rest[i] = Quaternion.Inverse(transform.rotation) * _legs[i].rotation;
             }
+        }
+
+        private void Update() => CorrectPose();
+
+        internal void CorrectPose()
+        {
+            // Muscle-only clips without root translation can fold the knees above
+            // the pelvis. Leave authored poses and the seated driver untouched.
+            if (!_rig || !_rig.isActiveAndEnabled || !_hips || !_rig.AnimationDriver ||
+                _rig.AnimationDriver.IsDriving || _hips.position.y > _rig.FeetWorldY + .2f) return;
+
+            float bend = _rig.IsCrouching ? 46f : 0f;
+            float swing = _rig.LegSwing;
+            for (int i = 0; i < _legs.Length; i++)
+            {
+                float stride = i % 2 == 0 ? swing : -swing;
+                float angle = i < 2 ? stride - bend : i < 4 ? Mathf.Max(0f, stride) + bend : 0f;
+                _legs[i].rotation = transform.rotation * Quaternion.Euler(angle, 0f, 0f) * _rest[i];
+            }
+            float ankle = Mathf.Min(_legs[4].position.y, _legs[5].position.y);
+            _hips.position += Vector3.up * (_rig.FeetWorldY + .09f - ankle);
         }
     }
 }

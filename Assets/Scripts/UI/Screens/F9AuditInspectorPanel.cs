@@ -131,7 +131,7 @@ namespace NeonDistrict.UI.Screens
             outline.effectColor = ChineseUiStyleFactory.AccentAmber;
             outline.effectDistance = new Vector2(2f, -2f);
 
-            ChineseUiStyleFactory.AddVerticalLayout(gameObject, 18, 10f);
+            ChineseUiStyleFactory.AddVerticalLayout(gameObject, 18, 10f).childControlHeight = true;
 
             // Header
             var header = new GameObject("AuditHeader", typeof(RectTransform), typeof(HorizontalLayoutGroup));
@@ -144,22 +144,23 @@ namespace NeonDistrict.UI.Screens
             hl.childForceExpandWidth = true;
 
             var title = ChineseUiStyleFactory.CreateText("Title", header.transform, "F9 全局总账与一致性核查面板", 20, ChineseUiStyleFactory.AccentAmber, TextAnchor.MiddleLeft, FontStyle.Bold);
-            title.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
+            title.GetComponent<LayoutElement>().flexibleWidth = 1f;
 
             _overallBadgeText = ChineseUiStyleFactory.CreateText("OverallBadge", header.transform, "[待核查]", 16, ChineseUiStyleFactory.AccentEmerald, TextAnchor.MiddleRight, FontStyle.Bold);
-            _overallBadgeText.gameObject.AddComponent<LayoutElement>().preferredWidth = 180f;
+            _overallBadgeText.GetComponent<LayoutElement>().preferredWidth = 180f;
 
+            var sections = ChineseUiStyleFactory.CreateScrollList("AuditSections", transform);
             // Section 1: Double-entry ledger conservation
-            _ledgerText = CreateSectionCard("LedgerCard", "复式总账守恒校验", 104f);
+            _ledgerText = CreateSectionCard(sections, "LedgerCard", "复式总账守恒校验", 104f);
 
             // Section 2: Deterministic replay consistency
-            _replayText = CreateSectionCard("ReplayCard", "DeterministicReplayEngine 事件重演一致性", 96f);
+            _replayText = CreateSectionCard(sections, "ReplayCard", "DeterministicReplayEngine 事件重演一致性", 96f);
 
             // Section 3: Domain entities compliance
-            _domainText = CreateSectionCard("DomainCard", "载具 / 合约 / 势力 / 战斗合规摘要", 116f);
+            _domainText = CreateSectionCard(sections, "DomainCard", "载具 / 合约 / 势力 / 战斗合规摘要", 116f);
 
             // Section 4: Save slots SHA-256 & backup health
-            _saveHealthText = CreateSectionCard("SaveCard", "多槽位存档 SHA-256 完整性与备份健康", 136f);
+            _saveHealthText = CreateSectionCard(sections, "SaveCard", "多槽位存档 SHA-256 完整性与备份健康", 136f);
 
             // Footer buttons
             var footer = new GameObject("AuditFooter", typeof(RectTransform), typeof(HorizontalLayoutGroup));
@@ -175,17 +176,17 @@ namespace NeonDistrict.UI.Screens
             _closeButton = ChineseUiStyleFactory.CreateButton("Btn_AuditClose", footer.transform, "收起核查面板 (F9 / ESC)", () => SetVisible(false), ChineseUiStyleFactory.ButtonNormal, 15, 38f);
         }
 
-        private Text CreateSectionCard(string name, string headerTitle, float minHeight)
+        private Text CreateSectionCard(Transform parent, string name, string headerTitle, float minHeight)
         {
-            var card = ChineseUiStyleFactory.CreatePanel(name, transform, ChineseUiStyleFactory.PanelCardBg, ChineseUiStyleFactory.BorderSubtle);
+            var card = ChineseUiStyleFactory.CreatePanel(name, parent, ChineseUiStyleFactory.PanelCardBg, ChineseUiStyleFactory.BorderSubtle);
             card.gameObject.AddComponent<LayoutElement>().minHeight = minHeight;
-            ChineseUiStyleFactory.AddVerticalLayout(card.gameObject, 10, 4f);
+            ChineseUiStyleFactory.AddVerticalLayout(card.gameObject, 10, 4f).childControlHeight = true;
 
             var hdr = ChineseUiStyleFactory.CreateText("SectionHeader", card, headerTitle, 14, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft, FontStyle.Bold);
-            hdr.gameObject.AddComponent<LayoutElement>().minHeight = 20f;
+            hdr.GetComponent<LayoutElement>().minHeight = 20f;
 
             var body = ChineseUiStyleFactory.CreateText("SectionBody", card, string.Empty, 13, ChineseUiStyleFactory.TextPrimary, TextAnchor.UpperLeft);
-            body.gameObject.AddComponent<LayoutElement>().flexibleHeight = 1f;
+            body.GetComponent<LayoutElement>().flexibleHeight = 1f;
             return body;
         }
 

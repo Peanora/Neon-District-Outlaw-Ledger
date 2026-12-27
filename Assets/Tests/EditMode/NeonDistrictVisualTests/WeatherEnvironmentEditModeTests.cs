@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using NeonDistrict.Core.Models;
 using NUnit.Framework;
 using UnityEditor;
@@ -45,8 +46,28 @@ namespace NeonDistrict.World.Tests
             volume.sharedProfile = AssetDatabase.LoadAssetAtPath<VolumeProfile>(ProfilePath);
             probes = Array.ConvertAll(new[] { MainIntersection, CommercialPlaza, IndustrialDock },
                 key => EnsureReflectionProbe(root.transform, key, Vector3.zero, Vector3.one));
-            dusk = AssetDatabase.LoadAssetAtPath<Material>("Assets/Settings/NeonDistrictDuskSkybox.mat");
-            rain = AssetDatabase.LoadAssetAtPath<Material>("Assets/Settings/NeonDistrictRainSkybox.mat");
+            dusk = LoadSky("Dusk");
+            rain = LoadSky("Rain");
+        }
+
+        private static Material LoadSky(string weatherName)
+        {
+            var source = AssetDatabase.LoadAssetAtPath<Material>($"Assets/Settings/NeonDistrict{weatherName}Skybox.mat");
+            Assert.IsNotNull(source, weatherName);
+            var panoramic = Shader.Find("Skybox/Panoramic");
+            Assert.IsNotNull(panoramic);
+            if (source.shader == panoramic) return source;
+
+            // Match RealisticAssetCatalogBaker.LoadSky when built-in shader IDs differ.
+            var baked = AssetDatabase.LoadAllAssetsAtPath(RealisticAssetPaths.CatalogAssetPath)
+                .OfType<Material>().SingleOrDefault(m => m.name == $"Baked_{weatherName}Skybox");
+            if (baked) return baked;
+
+            // A focused test may run before the first bake. Keep the authored HDRI and exposure.
+            var copy = new Material(panoramic);
+            EditorUtility.CopySerialized(source, copy);
+            copy.shader = panoramic;
+            return copy;
         }
 
         [TearDown]
@@ -60,6 +81,8 @@ namespace NeonDistrict.World.Tests
             RenderSettings.fogColor = previousFogColor;
             RenderSettings.fogDensity = previousFogDensity;
             if (scene.IsValid()) EditorSceneManager.ClosePreviewScene(scene);
+            if (dusk && !EditorUtility.IsPersistent(dusk)) UnityEngine.Object.DestroyImmediate(dusk);
+            if (rain && !EditorUtility.IsPersistent(rain)) UnityEngine.Object.DestroyImmediate(rain);
         }
 
         private static void AssertSky(Material sky, Texture hdri, float exposure)

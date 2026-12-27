@@ -1,10 +1,11 @@
 using System;
+using System.Collections.Generic;
 using NeonDistrict.Core.Models;
 using NeonDistrict.Core.Vehicles;
 using NeonDistrict.Gameplay.Contracts;
 using NeonDistrict.Gameplay.Core;
 using NeonDistrict.Gameplay.Player;
-using NeonDistrict.Gameplay.World;
+using NeonDistrict.Gameplay.AI;
 using UnityEngine;
 using UnityEngine.InputSystem;
 
@@ -16,10 +17,23 @@ namespace NeonDistrict.Gameplay.Vehicles
         VehicleDriver = 1
     }
 
+    public readonly struct VehicleMountCandidate
+    {
+        public GameObject Root { get; }
+        public float Distance { get; }
+        public bool IsTraffic { get; }
+
+        public VehicleMountCandidate(GameObject root, float distance, bool isTraffic)
+        {
+            Root = root;
+            Distance = distance;
+            IsTraffic = isTraffic;
+        }
+    }
+
     public class PlayerVehicleMountController : MonoBehaviour
     {
-        [Header("Mount Settings")]
-        [SerializeField] private float mountRange = 4.8f;
+        private const float MountRange = 5.5f;
         [SerializeField] private float toggleCooldown = 0.25f;
 
         [Header("Vehicle Chase Camera")]
@@ -35,7 +49,14 @@ namespace NeonDistrict.Gameplay.Vehicles
         private RuntimeFocusState _focusState;
         private UrbanAudioController _audioController;
         private Camera _followCamera;
-        private ContractWorldOrchestrator _contractOrchestrator;
+        private CityTrafficManager _traffic;
+        private GameObject _trafficRoot;
+        private Transform _driverModel;
+        private readonly HashSet<(Collider Hull, Collider Driver)> _mountPairs = new HashSet<(Collider, Collider)>();
+        private readonly List<Collider> _driverParts = new List<Collider>();
+        private readonly List<Collider> _hullParts = new List<Collider>();
+        private Vector3 _lastPosition;
+        private float _lastYaw;
 
         private static int _lastInteractConsumedFrame = -1;
 
@@ -80,12 +101,7 @@ namespace NeonDistrict.Gameplay.Vehicles
             UrbanAudioController audioController = null,
             Camera followCamera = null)
         {
-            if (_currentVehicle != null)
-            {
-                _currentVehicle.OnVehicleDisabled -= HandleMountedVehicleDisabled;
-                _currentVehicle.SetPlayerControlled(false);
-            }
-
+            DismountCurrentVehicle();
             _playerRig = playerRig;
             _registry = registry;
             _spawner = spawner;
@@ -94,7 +110,7 @@ namespace NeonDistrict.Gameplay.Vehicles
             _followCamera = followCamera != null
                 ? followCamera
                 : (_playerRig != null && _playerRig.FollowCamera != null ? _playerRig.FollowCamera : Camera.main);
-            _contractOrchestrator = null;
+            _traffic = GetComponent<CityTrafficManager>();
 
             ActiveInputOwner = InputOwnerMode.PlayerOnFoot;
             _currentVehicle = null;
@@ -106,6 +122,14 @@ namespace NeonDistrict.Gameplay.Vehicles
 
         private void Update()
         {
+            if (ActiveInputOwner == InputOwnerMode.VehicleDriver &&
+                (!_currentVehicle || !_currentVehicle.isActiveAndEnabled || !_currentVehicle.IsPlayerControlled ||
+                 !_currentVehicle.CanBeDriven || (_trafficRoot && (!_traffic || !_traffic.isActiveAndEnabled))))
+            {
+                DismountCurrentVehicle();
+                return;
+            }
+
             if (_cooldownTimer > 0f)
             {
                 _cooldownTimer -= Time.deltaTime;
@@ -133,88 +157,122 @@ namespace NeonDistrict.Gameplay.Vehicles
                         _cooldownTimer = toggleCooldown;
                     }
                 }
-                else if (_playerRig != null && !HasHigherPriorityOnFootInteractable())
+                else if (!WasInteractConsumedThisFrame && TryMountNearestVehicle())
                 {
-                    var nearest = FindNearestVehicle(_playerRig.transform.position, mountRange);
-                    if (nearest != null && TryConsumeInteractKeyThisFrame())
-                    {
-                        TryMountVehicle(nearest);
-                        _cooldownTimer = toggleCooldown;
-                    }
+                    TryConsumeInteractKeyThisFrame();
+                    _cooldownTimer = toggleCooldown;
                 }
             }
         }
 
-        public bool HasHigherPriorityOnFootInteractable()
-        {
-            if (_playerRig == null) return false;
-
-            Vector3 playerPos = _playerRig.transform.position;
-
-            // Priority 1 (on foot): Active contract world objective within interact radius
-            if (_contractOrchestrator == null)
-            {
-                _contractOrchestrator = FindFirstObjectByType<ContractWorldOrchestrator>();
-            }
-            if (_contractOrchestrator != null &&
-                _contractOrchestrator.isActiveAndEnabled &&
-                _contractOrchestrator.HasActiveWorldContract &&
-                _contractOrchestrator.CurrentObjective != null)
-            {
-                float objDist = Vector3.Distance(playerPos, _contractOrchestrator.CurrentObjective.WorldPosition);
-                if (objDist <= _contractOrchestrator.CurrentObjective.InteractRadius)
-                {
-                    return true;
-                }
-            }
-
-            // Priority 2 (on foot): World terminal trigger within interact radius (e.g. Safehouse garage terminals)
-            var terminals = InteractableTerminalTrigger.AllActive;
-            for (int i = 0; i < terminals.Count; i++)
-            {
-                var t = terminals[i];
-                if (t == null || !t.isActiveAndEnabled) continue;
-                if (t.IsPlayerInRange || Vector3.Distance(playerPos, t.transform.position) <= t.InteractRadius)
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
+        public bool HasHigherPriorityOnFootInteractable() =>
+            _playerRig && ContractWorldOrchestrator.HasActiveObjectiveInRange(_playerRig.transform.position);
 
         private void LateUpdate()
         {
-            if (!IsMounted || _currentVehicle == null || _followCamera == null)
+            if (!IsMounted) return;
+            _lastPosition = _currentVehicle.transform.position;
+            _lastYaw = _currentVehicle.transform.eulerAngles.y;
+            if (_playerRig)
+                _playerRig.transform.SetPositionAndRotation(_lastPosition, Quaternion.Euler(0f, _lastYaw, 0f));
+
+            if (_followCamera && (!_focusState || _focusState.IsGameplayInputEnabled))
+                UpdateVehicleChaseCamera(Time.deltaTime);
+        }
+
+        private CityTrafficManager Traffic
+        {
+            get
             {
-                return;
+                if (!_traffic) _traffic = GetComponent<CityTrafficManager>() ?? FindFirstObjectByType<CityTrafficManager>();
+                return _traffic;
+            }
+        }
+
+        public bool TryGetMountCandidate(out VehicleMountCandidate candidate) =>
+            ResolveCandidate(out candidate, out _);
+
+        public bool TryGetNearestMountCandidate(out VehicleMountCandidate candidate) =>
+            TryGetMountCandidate(out candidate);
+
+        internal bool HasCandidateFor(Transform player) =>
+            _playerRig && _playerRig.transform == player && TryGetMountCandidate(out _);
+
+        private bool ResolveCandidate(out VehicleMountCandidate candidate, out RealisticVehicleController rejected)
+        {
+            candidate = default;
+            rejected = null;
+            if (!isActiveAndEnabled || !_playerRig || !_playerRig.isActiveAndEnabled ||
+                ActiveInputOwner != InputOwnerMode.PlayerOnFoot || (_focusState && !_focusState.IsGameplayInputEnabled) ||
+                HasHigherPriorityOnFootInteractable()) return false;
+
+            var position = _playerRig.transform.position;
+            float rejectedDistance = MountRange;
+            var vehicles = _spawner ? _spawner.GetAllSpawnedVehicles() :
+                FindObjectsByType<RealisticVehicleController>(FindObjectsSortMode.None);
+            foreach (var car in vehicles)
+            {
+                if (!car || !car.isActiveAndEnabled || car.IsPlayerControlled ||
+                    !car.TryGetComponent<BoxCollider>(out var box) || !box.enabled || box.isTrigger ||
+                    (!_spawner && car.GetComponentInParent<CityTrafficManager>() is CityTrafficManager fleet &&
+                     fleet.IsTrafficVehicle(car.gameObject)) ||
+                    (_registry != null && !_registry.IsOwned(car.VehicleId))) continue;
+                float distance = Vector3.Distance(position, car.transform.position);
+                if (!(distance <= MountRange)) continue;
+                if (!car.CanBeDriven)
+                {
+                    if (distance <= rejectedDistance)
+                    {
+                        rejectedDistance = distance;
+                        rejected = car;
+                    }
+                    continue;
+                }
+                if (!candidate.Root || distance < candidate.Distance ||
+                    (distance == candidate.Distance && string.CompareOrdinal(car.VehicleId,
+                        candidate.Root.GetComponent<RealisticVehicleController>().VehicleId) < 0))
+                    candidate = new VehicleMountCandidate(car.gameObject, distance, false);
             }
 
-            // Keep hidden player transform aligned with vehicle so minimap / triggers track player position
-            if (_playerRig != null)
+            // Prefer a drivable owned car within reach even when traffic passes closer.
+            if (candidate.Root && _registry != null) return true;
+            var manager = Traffic;
+            if (manager)
             {
-                _playerRig.transform.position = _currentVehicle.transform.position;
+                foreach (var agent in manager.Agents)
+                {
+                    if (!manager.CanTakeOver(agent)) continue;
+                    float distance = Vector3.Distance(position, agent.Transform.position);
+                    if (distance <= MountRange && (!candidate.Root || distance < candidate.Distance))
+                        candidate = new VehicleMountCandidate(agent.Root, distance, true);
+                }
             }
-
-            UpdateVehicleChaseCamera(Time.deltaTime);
+            return candidate.Root != null;
         }
 
         public bool TryMountNearestVehicle()
         {
-            if (_playerRig == null || IsMounted) return false;
-
-            var nearest = FindNearestVehicle(_playerRig.transform.position, mountRange);
-            if (nearest == null)
+            if (!ResolveCandidate(out var candidate, out var rejected))
             {
+                if (rejected) RejectMount(rejected, VehicleErrors.VehicleNotDrivable,
+                    rejected.CurrentState == VehicleState.PoliceImpounded ? "车辆已被警方扣押，赎回前无法驾驶。" : "车辆已损毁待修，修复前无法驾驶。");
                 return false;
             }
+            if (!candidate.IsTraffic)
+                return TryMountVehicle(candidate.Root.GetComponent<RealisticVehicleController>());
 
-            return TryMountVehicle(nearest);
+            if (!Traffic.TryTakeOver(candidate.Root, out var car)) return false;
+            _trafficRoot = candidate.Root;
+            if (TryMountVehicle(car)) return true;
+            Traffic.Release(_trafficRoot);
+            _trafficRoot = null;
+            return false;
         }
 
         public bool TryMountVehicle(RealisticVehicleController vehicle)
         {
-            if (vehicle == null || _playerRig == null) return false;
+            if (!vehicle || !vehicle.isActiveAndEnabled || vehicle.IsPlayerControlled || !_playerRig || IsMounted)
+                return false;
 
             LastMountRejected = false;
             LastRejectionCode = string.Empty;
@@ -253,6 +311,10 @@ namespace NeonDistrict.Gameplay.Vehicles
                 vehicle.SyncFromRegistry();
             }
 
+            vehicle.SetPlayerControlled(true, _focusState);
+            if (!vehicle.IsPlayerControlled) return false;
+            _lastPosition = vehicle.transform.position;
+            _lastYaw = vehicle.transform.eulerAngles.y;
             // G3D-07: Switch ActiveInputOwner cleanly from PlayerOnFoot -> VehicleDriver
             ActiveInputOwner = InputOwnerMode.VehicleDriver;
             _currentVehicle = vehicle;
@@ -262,13 +324,25 @@ namespace NeonDistrict.Gameplay.Vehicles
             {
                 _playerRig.Controller.enabled = false;
             }
-            if (_playerRig.CharacterVisualRoot != null)
+            var visual = _playerRig.CharacterVisualRoot;
+            var driver = _playerRig.AnimationDriver;
+            if (driver) driver.SetDriving(true);
+            if (visual)
             {
-                _playerRig.CharacterVisualRoot.gameObject.SetActive(false);
+                // Keep the live skeleton outside the hidden on-foot holder.
+                if (driver && driver.Animator && driver.Animator.transform != visual &&
+                    driver.Animator.transform.IsChildOf(visual))
+                {
+                    _driverModel = driver.Animator.transform;
+                    while (_driverModel.parent != visual)
+                        _driverModel = _driverModel.parent;
+                    _driverModel.SetParent(_playerRig.transform, false);
+                }
+                if (!driver || _driverModel) visual.gameObject.SetActive(false);
             }
             _playerRig.enabled = false;
+            IgnoreDriverCollisions(vehicle);
 
-            _currentVehicle.SetPlayerControlled(true);
             _cameraVel = Vector3.zero;
             MountCount++;
             _audioController?.PlayInteract();
@@ -276,37 +350,81 @@ namespace NeonDistrict.Gameplay.Vehicles
             return true;
         }
 
+        private void FixedUpdate()
+        {
+            // Equipment and doors can be added or re-enabled between physics steps.
+            if (IsMounted && _playerRig) IgnoreDriverCollisions(_currentVehicle);
+        }
+
+        private void IgnoreDriverCollisions(RealisticVehicleController vehicle)
+        {
+            _playerRig.GetComponentsInChildren(false, _driverParts);
+            vehicle.GetComponentsInChildren(false, _hullParts);
+            foreach (var hull in _hullParts)
+            {
+                if (!hull.enabled) continue;
+                foreach (var part in _driverParts)
+                {
+                    if (!part.enabled || part == hull || Physics.GetIgnoreCollision(hull, part)) continue;
+                    Physics.IgnoreCollision(hull, part);
+                    _mountPairs.Add((hull, part));
+                }
+            }
+            _driverParts.Clear();
+            _hullParts.Clear();
+        }
+
         public void DismountCurrentVehicle()
         {
-            if (_currentVehicle == null) return;
-
+            if (ActiveInputOwner != InputOwnerMode.VehicleDriver) return;
             var prevVehicle = _currentVehicle;
-            prevVehicle.OnVehicleDisabled -= HandleMountedVehicleDisabled;
-            prevVehicle.SetPlayerControlled(false);
+            if (prevVehicle)
+            {
+                _lastPosition = prevVehicle.transform.position;
+                _lastYaw = prevVehicle.transform.eulerAngles.y;
+                prevVehicle.OnVehicleDisabled -= HandleMountedVehicleDisabled;
+                prevVehicle.SetPlayerControlled(false);
+            }
+            if (_traffic && _trafficRoot) _traffic.Release(_trafficRoot);
+            _trafficRoot = null;
             _currentVehicle = null;
-
             ActiveInputOwner = InputOwnerMode.PlayerOnFoot;
 
-            if (_playerRig != null)
+            if (!gameObject.scene.isLoaded)
             {
-                Vector3 exitPos = FindSafeDismountPosition(prevVehicle.transform);
-                _playerRig.transform.position = exitPos;
-                _playerRig.transform.rotation = Quaternion.Euler(0f, prevVehicle.transform.eulerAngles.y, 0f);
+                _mountPairs.Clear();
+                _driverModel = null;
+                return;
+            }
 
-                if (_playerRig.CharacterVisualRoot != null)
+            foreach (var pair in _mountPairs)
+                if (pair.Hull && pair.Driver && pair.Hull.enabled && pair.Driver.enabled &&
+                    pair.Hull.gameObject.activeInHierarchy && pair.Driver.gameObject.activeInHierarchy)
+                    Physics.IgnoreCollision(pair.Hull, pair.Driver, false);
+            _mountPairs.Clear();
+            if (_playerRig)
+            {
+                var rotation = Quaternion.Euler(0f, _lastYaw, 0f);
+                _playerRig.transform.SetPositionAndRotation(FindSafeDismountPosition(_lastPosition, rotation), rotation);
+                if (_playerRig.AnimationDriver) _playerRig.AnimationDriver.SetDriving(false);
+                var visual = _playerRig.CharacterVisualRoot;
+                if (visual)
                 {
-                    _playerRig.CharacterVisualRoot.gameObject.SetActive(true);
+                    visual.gameObject.SetActive(true);
+                    visual.localRotation = Quaternion.identity;
+                    if (_driverModel) _driverModel.SetParent(visual, false);
                 }
                 if (_playerRig.Controller != null)
                 {
                     _playerRig.Controller.enabled = true;
                 }
                 _playerRig.enabled = true;
-                _playerRig.SetCameraAngles(prevVehicle.transform.eulerAngles.y, 14f);
+                _playerRig.SetCameraAngles(_lastYaw, 14f);
             }
 
+            _driverModel = null;
             DismountCount++;
-            _audioController?.PlayInteract();
+            if (_audioController) _audioController.PlayInteract();
             OnMountStateChanged?.Invoke(false, prevVehicle);
         }
 
@@ -328,55 +446,21 @@ namespace NeonDistrict.Gameplay.Vehicles
             OnMountRejected?.Invoke(vehicle, errorCode, reason);
         }
 
-        private RealisticVehicleController FindNearestVehicle(Vector3 playerPos, float maxDist)
-        {
-            RealisticVehicleController best = null;
-            float bestSqr = maxDist * maxDist;
+        private void OnDisable() => DismountCurrentVehicle();
 
-            if (_spawner != null)
-            {
-                foreach (var v in _spawner.GetAllSpawnedVehicles())
-                {
-                    if (v == null || !v.gameObject.activeInHierarchy) continue;
-                    float sqr = (v.transform.position - playerPos).sqrMagnitude;
-                    if (sqr <= bestSqr)
-                    {
-                        bestSqr = sqr;
-                        best = v;
-                    }
-                }
-            }
-            else
-            {
-                var all = FindObjectsByType<RealisticVehicleController>(FindObjectsSortMode.None);
-                foreach (var v in all)
-                {
-                    if (v == null || !v.gameObject.activeInHierarchy) continue;
-                    float sqr = (v.transform.position - playerPos).sqrMagnitude;
-                    if (sqr <= bestSqr)
-                    {
-                        bestSqr = sqr;
-                        best = v;
-                    }
-                }
-            }
-
-            return best;
-        }
-
-        private Vector3 FindSafeDismountPosition(Transform vehicleTransform)
+        private Vector3 FindSafeDismountPosition(Vector3 position, Quaternion rotation)
         {
             Vector3[] candidateOffsets =
             {
-                -vehicleTransform.right * 2.3f,
-                vehicleTransform.right * 2.3f,
-                -vehicleTransform.forward * 3.4f,
-                vehicleTransform.forward * 3.4f
+                -(rotation * Vector3.right) * 2.3f,
+                (rotation * Vector3.right) * 2.3f,
+                -(rotation * Vector3.forward) * 3.4f,
+                (rotation * Vector3.forward) * 3.4f
             };
 
             foreach (var offset in candidateOffsets)
             {
-                Vector3 candidate = vehicleTransform.position + offset;
+                Vector3 candidate = position + offset;
                 candidate.y = SampleGroundY(candidate) + 0.05f;
                 if (!Physics.CheckCapsule(
                         candidate + Vector3.up * 0.45f,
@@ -389,7 +473,7 @@ namespace NeonDistrict.Gameplay.Vehicles
                 }
             }
 
-            Vector3 fallback = vehicleTransform.position - vehicleTransform.right * 2.5f;
+            Vector3 fallback = position - (rotation * Vector3.right) * 2.5f;
             fallback.y = SampleGroundY(fallback) + 0.1f;
             return fallback;
         }

@@ -26,8 +26,19 @@ namespace NeonDistrict.Gameplay.Core
         }
     }
 
+    public interface IRuntimeFocusOwner
+    {
+        RuntimeFocusState FocusState { get; }
+    }
+
     public class RuntimeFocusState : MonoBehaviour
     {
+        // Standalone gameplay handles Escape only when no active UI owns it.
+        public static MonoBehaviour EscapeInputOwner { get; set; }
+
+        private bool CanApplyGlobalFocus => !EscapeInputOwner || !EscapeInputOwner.isActiveAndEnabled ||
+            !(EscapeInputOwner is IRuntimeFocusOwner owner) || owner.FocusState == this;
+
         private readonly List<string> _activePanels = new List<string>();
         private readonly HashSet<string> _pausingPanels = new HashSet<string>();
         private UrbanAudioController _audioController;
@@ -48,6 +59,7 @@ namespace NeonDistrict.Gameplay.Core
 
         private void Update()
         {
+            if (EscapeInputOwner != null && EscapeInputOwner.isActiveAndEnabled) return;
             var kb = Keyboard.current;
             if (kb != null && kb.escapeKey.wasPressedThisFrame)
             {
@@ -92,8 +104,19 @@ namespace NeonDistrict.Gameplay.Core
 
         public void CloseAllPanels()
         {
+            SetUiPanels(null, false, null);
+        }
+
+        public void SetUiPanels(string screen, bool pauseTime, string overlay)
+        {
             _activePanels.Clear();
             _pausingPanels.Clear();
+            if (!string.IsNullOrEmpty(screen))
+            {
+                _activePanels.Add(screen);
+                if (pauseTime) _pausingPanels.Add(screen);
+            }
+            if (!string.IsNullOrEmpty(overlay)) _activePanels.Add(overlay);
             ApplyFocusState();
         }
 
@@ -101,15 +124,18 @@ namespace NeonDistrict.Gameplay.Core
         {
             bool gameplay = _activePanels.Count == 0;
             DesiredCursorLockMode = gameplay ? CursorLockMode.Locked : CursorLockMode.None;
-            Cursor.lockState = DesiredCursorLockMode;
-            Cursor.visible = !gameplay;
-            Time.timeScale = _pausingPanels.Count > 0 ? 0f : 1f;
+            if (CanApplyGlobalFocus)
+            {
+                Cursor.lockState = DesiredCursorLockMode;
+                Cursor.visible = !gameplay;
+                Time.timeScale = _pausingPanels.Count > 0 ? 0f : 1f;
+            }
             OnFocusModeChanged?.Invoke(gameplay);
         }
 
         private void OnDestroy()
         {
-            Time.timeScale = 1f;
+            if (CanApplyGlobalFocus) Time.timeScale = 1f;
         }
     }
 
@@ -286,7 +312,7 @@ namespace NeonDistrict.Gameplay.Core
         public static NeonDistrictBootstrap TryBootstrapActiveScene()
         {
             var activeScene = SceneManager.GetActiveScene();
-            var existing = FindFirstObjectByType<NeonDistrictBootstrap>();
+            var existing = Instance != null ? Instance : FindFirstObjectByType<NeonDistrictBootstrap>();
 
             if (existing == null && !string.Equals(activeScene.name, TargetSceneName, StringComparison.OrdinalIgnoreCase))
             {
@@ -320,7 +346,10 @@ namespace NeonDistrict.Gameplay.Core
 
         public void InitializeIfNeeded()
         {
+            if (Instance != null && Instance != this) return;
+            Instance = this;
             bool coreReady = IsInitialized
+                && FocusState != null && AudioController != null
                 && WorldResult != null
                 && WorldResult.WorldRoot != null
                 && PlayerRig != null
@@ -335,8 +364,7 @@ namespace NeonDistrict.Gameplay.Core
                 bakedWorld.transform.parent || bakedWorld.name != NeonDistrictWorldBuilder.WorldRootName))
                 throw new InvalidOperationException("NeonDistrict requires a baked world root. Run BakeCatalogAndScene.");
 
-            IsInitialized = true;
-            Instance = this;
+            IsInitialized = false;
 
             if (Catalog == null)
             {
@@ -357,6 +385,7 @@ namespace NeonDistrict.Gameplay.Core
                 if (!weather) weather = existingWorld.AddComponent<DynamicWeatherLightingController>();
                 if (!weather.ActiveSkyboxMaterial)
                     weather.Initialize(Catalog, WorldResult.RainAnchor, WeatherMode.ClearDusk);
+                weather.BindWorldMaterials(WorldResult);
                 WorldResult.WeatherController = weather;
                 WorldResult.RainAnchor = weather.RainAnchor;
             }
@@ -391,6 +420,7 @@ namespace NeonDistrict.Gameplay.Core
             }
 
             EnsureV2WorldSystems();
+            IsInitialized = true;
         }
 
         private void EnsureV2WorldSystems()
@@ -465,6 +495,7 @@ namespace NeonDistrict.Gameplay.Core
 
         private static WorldBuildResult CollectExistingWorldResult(GameObject worldRoot, RealisticAssetCatalog catalog)
         {
+            NeonDistrictWorldBuilder.RestoreDistrictVisuals(worldRoot.transform, catalog);
             var result = new WorldBuildResult
             {
                 WorldRoot = worldRoot,
@@ -494,7 +525,7 @@ namespace NeonDistrict.Gameplay.Core
                     }
                 }
                 if (t.name.StartsWith("Vehicle_", StringComparison.Ordinal)) result.SpawnedVehiclesCount++;
-                else if (t.name.Contains("_Building_") || t.name == "Safehouse_GarageBuilding")
+                else if (NeonDistrictWorldBuilder.IsDistrictBuilding(t) || t.name == "Safehouse_GarageBuilding")
                 {
                     result.SpawnedBuildingsCount++;
                 }

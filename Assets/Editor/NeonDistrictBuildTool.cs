@@ -1,15 +1,17 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using NeonDistrict.World;
 using UnityEditor;
 using UnityEditor.Build.Reporting;
 using UnityEngine;
+using static NeonDistrict.World.RealisticAssetPaths;
 
 namespace NeonDistrict.Editor
 {
     public static class NeonDistrictBuildTool
     {
-        public const string DefaultOutputExePath = "E:/NeonDistrictBuild/NeonDistrict.exe";
+        public const string DefaultOutputExePath = "Build/Windows/Game.exe";
 
         [MenuItem("NeonDistrict/Build Windows x64 Standalone")]
         public static void BuildWindows64()
@@ -20,9 +22,11 @@ namespace NeonDistrict.Editor
 
         public static BuildReport BuildWindows64WithReport(string outputExePath = null)
         {
-            string resolvedOutput = NormalizeOutputExePath(outputExePath);
+            var options = CreateBuildOptions(outputExePath);
+            string resolvedOutput = options.locationPathName;
 
-            // 1. Refresh RealisticAssetCatalog asset and verify non-hollow V2 assets/templates before building
+            // Baking replaces saved clip references even when the source mount is incomplete.
+            ValidateAnimationSources(File.Exists);
             var catalog = RealisticAssetCatalogBaker.BakeCatalog();
             bool isHollow = RealisticAssetCatalogBaker.IsCatalogFileHollowShell(RealisticAssetPaths.CatalogAssetPath);
             if (catalog == null ||
@@ -36,7 +40,7 @@ namespace NeonDistrict.Editor
                     $"[NeonDistrictBuildTool] RealisticAssetCatalog.asset verification failed: null={catalog == null}, hollow={isHollow}, populated={catalog?.IsPopulated ?? false}, allClips={catalog?.HasAllAnimationClips ?? false}, templates={catalog?.HasCompleteBakedTemplates ?? false}.");
             }
 
-            // 2. Ensure entry scene exists (without touching EditorBuildSettings or ProjectSettings/*)
+            // Ensure entry scene exists without changing EditorBuildSettings.
             if (!File.Exists(RealisticAssetPaths.SceneAssetPath))
             {
                 Debug.LogWarning($"[NeonDistrictBuildTool] {RealisticAssetPaths.SceneAssetPath} not found; baking scene first.");
@@ -54,17 +58,6 @@ namespace NeonDistrict.Editor
                 Directory.CreateDirectory(outputDir);
             }
 
-            BuildOptions buildOptions = HasFlag("-developmentBuild") ? BuildOptions.Development : BuildOptions.None;
-
-            // Specify scenes directly on BuildPlayerOptions; never mutate EditorBuildSettings.scenes or ProjectSettings/*
-            var options = new BuildPlayerOptions
-            {
-                scenes = new[] { RealisticAssetPaths.SceneAssetPath },
-                locationPathName = resolvedOutput,
-                target = BuildTarget.StandaloneWindows64,
-                options = buildOptions
-            };
-
             Debug.Log($"[NeonDistrictBuildTool] Starting StandaloneWindows64 build -> {resolvedOutput} (scene={RealisticAssetPaths.SceneAssetPath})");
             BuildReport report = BuildPipeline.BuildPlayer(options);
             BuildSummary summary = report.summary;
@@ -79,6 +72,31 @@ namespace NeonDistrict.Editor
             }
 
             return report;
+        }
+
+        private static void ValidateAnimationSources(Func<string, bool> exists)
+        {
+            // UAL1 is required for pistol and driving clips and covers several locomotion clips.
+            var missing = new List<string>();
+            if (!exists(Ual1Library)) missing.Add(Ual1Library);
+            if (!exists(ClipRifleAimIdle)) missing.Add(ClipRifleAimIdle);
+            if (!exists(ClipRun) && !exists(ClipRunFallback))
+                missing.Add($"{ClipRun} or {ClipRunFallback}");
+            if (!exists(ClipRifleFire) && !exists(ClipRifleFireFallback))
+                missing.Add($"{ClipRifleFire} or {ClipRifleFireFallback}");
+            if (missing.Count > 0)
+                throw new FileNotFoundException("Missing district animation sources:\n" + string.Join("\n", missing));
+        }
+
+        private static BuildPlayerOptions CreateBuildOptions(string path)
+        {
+            return new BuildPlayerOptions
+            {
+                scenes = new[] { RealisticAssetPaths.SceneAssetPath },
+                locationPathName = NormalizeOutputExePath(path),
+                target = BuildTarget.StandaloneWindows64,
+                options = HasFlag("-developmentBuild") ? BuildOptions.Development : BuildOptions.None
+            };
         }
 
         private static string ResolveOutputPathFromArgs()
@@ -105,7 +123,7 @@ namespace NeonDistrict.Editor
             string path = string.IsNullOrWhiteSpace(rawPath) ? DefaultOutputExePath : rawPath.Trim();
             if (!path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
             {
-                path = Path.Combine(path, "NeonDistrict.exe");
+                path = Path.Combine(path, Path.GetFileName(DefaultOutputExePath));
             }
             return path.Replace('\\', '/');
         }

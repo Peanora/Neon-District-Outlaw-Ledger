@@ -64,7 +64,8 @@ namespace NeonDistrict.Gameplay.Contracts
         private Transform _worldContractsRoot;
         private readonly List<GameObject> _spawnedObjects = new List<GameObject>();
         private readonly List<CombatTargetActor> _spawnedGuards = new List<CombatTargetActor>();
-        private readonly List<PlayableGraph> _guardGraphs = new List<PlayableGraph>();
+        private readonly Dictionary<CombatTargetActor, AnimationMixerPlayable> _guardMixers =
+            new Dictionary<CombatTargetActor, AnimationMixerPlayable>();
         private readonly List<ContractAlertZone> _alertZones = new List<ContractAlertZone>();
 
         private int _opSerial;
@@ -680,19 +681,15 @@ namespace NeonDistrict.Gameplay.Contracts
             _garageRollerDoorPanel = null;
             _garageRollerDoorCollider = null;
 
-            for (int i = 0; i < _guardGraphs.Count; i++)
-            {
-                if (_guardGraphs[i].IsValid())
-                {
-                    _guardGraphs[i].Destroy();
-                }
-            }
-            _guardGraphs.Clear();
+            foreach (var mixer in _guardMixers.Values)
+                if (mixer.IsValid()) mixer.GetGraph().Destroy();
+            _guardMixers.Clear();
 
             for (int i = 0; i < _spawnedGuards.Count; i++)
             {
                 if (_spawnedGuards[i] != null && _spawnedGuards[i].gameObject != null)
                 {
+                    _spawnedGuards[i].OnDefeated -= HandleGuardDefeated;
                     _spawnedGuards[i].gameObject.SetActive(false);
                 }
             }
@@ -730,6 +727,8 @@ namespace NeonDistrict.Gameplay.Contracts
             {
                 SimulateTimeElapsed(dt);
                 if (!HasActiveWorldContract) return;
+                foreach (var mixer in _guardMixers.Values)
+                    if (mixer.IsValid()) HumanoidRuntimeAnimationDriver.Advance(mixer.GetGraph(), mixer, dt);
 
                 if (IsAlarmActive)
                 {
@@ -1092,6 +1091,10 @@ namespace NeonDistrict.Gameplay.Contracts
             root.transform.SetParent(_worldContractsRoot, false);
             root.transform.position = pos;
             _spawnedObjects.Add(root);
+            var actor = root.AddComponent<CombatTargetActor>();
+            actor.Initialize(guardId, "SyndicateGuard", 80, 1.2f);
+            actor.OnDefeated += HandleGuardDefeated;
+            _spawnedGuards.Add(actor);
 
             if (_assetCatalog != null && _assetCatalog.playerCharacterPrefab != null)
             {
@@ -1112,23 +1115,22 @@ namespace NeonDistrict.Gameplay.Contracts
                     }
                 }
 
-                AnimationClip guardClip = _assetCatalog.rifleAimIdleClip ?? _assetCatalog.idleClip;
-                if (guardClip != null)
+                var animator = HumanoidRuntimeAnimationDriver.ConfigureModel(model, _assetCatalog);
+                var guardClip = _assetCatalog.rifleAimIdleClip;
+                if (!HumanoidRuntimeAnimationDriver.Usable(guardClip)) guardClip = _assetCatalog.idleClip;
+                if (HumanoidRuntimeAnimationDriver.Usable(guardClip))
                 {
-                    var animator = model.GetComponentInChildren<Animator>() ?? model.AddComponent<Animator>();
-                    animator.applyRootMotion = false;
-                    if (animator.avatar == null && _assetCatalog.locomotionAvatar != null)
-                    {
-                        animator.avatar = _assetCatalog.locomotionAvatar;
-                    }
                     var graph = PlayableGraph.Create("ContractGuard_" + guardId);
-                    graph.SetTimeUpdateMode(DirectorUpdateMode.GameTime);
+                    graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+                    var mixer = AnimationMixerPlayable.Create(graph, 1);
                     var clipPlayable = AnimationClipPlayable.Create(graph, guardClip);
                     clipPlayable.SetApplyFootIK(true);
+                    graph.Connect(clipPlayable, 0, mixer, 0);
+                    mixer.SetInputWeight(0, 1f);
                     var output = AnimationPlayableOutput.Create(graph, "GuardAnim", animator);
-                    output.SetSourcePlayable(clipPlayable);
+                    output.SetSourcePlayable(mixer);
                     graph.Play();
-                    _guardGraphs.Add(graph);
+                    _guardMixers.Add(actor, mixer);
                 }
             }
 
@@ -1136,10 +1138,18 @@ namespace NeonDistrict.Gameplay.Contracts
             cap.height = 1.78f;
             cap.radius = 0.36f;
             cap.center = new Vector3(0f, 0.89f, 0f);
+        }
 
-            var actor = root.AddComponent<CombatTargetActor>();
-            actor.Initialize(guardId, "SyndicateGuard", 80, 1.2f);
-            _spawnedGuards.Add(actor);
+        private void HandleGuardDefeated(CombatTargetActor actor, string weaponId)
+        {
+            actor.OnDefeated -= HandleGuardDefeated;
+            _spawnedGuards.Remove(actor);
+            if (_guardMixers.TryGetValue(actor, out var mixer))
+            {
+                _guardMixers.Remove(actor);
+                if (mixer.IsValid()) mixer.GetGraph().Destroy();
+            }
+            actor.gameObject.SetActive(false);
         }
 
         private void ClearCurrentObjectiveVisual()

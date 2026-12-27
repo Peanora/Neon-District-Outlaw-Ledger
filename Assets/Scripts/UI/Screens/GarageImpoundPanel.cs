@@ -90,6 +90,8 @@ namespace NeonDistrict.UI.Screens
         public void BindSession(GameDomainSession session)
         {
             _session = session;
+            _lastRequestSignature = _lastRequestKey = string.Empty;
+            LastOperationWasReplay = false;
             if (_built)
             {
                 RebuildVehicleRows();
@@ -506,7 +508,7 @@ namespace NeonDistrict.UI.Screens
             hLayout.childForceExpandWidth = true;
 
             var title = ChineseUiStyleFactory.CreateText("Title", header.transform, "安全屋车库终端  //  改装 · 保险理赔 · 扣押赎回 · 休息切换天气", 20, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft, FontStyle.Bold);
-            title.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
+            title.GetComponent<LayoutElement>().flexibleWidth = 1f;
 
             _safehouseRestButton = ChineseUiStyleFactory.CreateButton("Btn_SafehouseRest", header.transform, "安全屋休息 (切换霓虹雨夜)", () => TriggerSafehouseRestWeatherToggle(), ChineseUiStyleFactory.ButtonAccent, 13, 36f);
             _safehouseRestButton.GetComponent<LayoutElement>().preferredWidth = 210f;
@@ -520,7 +522,7 @@ namespace NeonDistrict.UI.Screens
             closeBtn.GetComponent<LayoutElement>().preferredWidth = 170f;
 
             _accountsText = ChineseUiStyleFactory.CreateText("Accounts", modal, string.Empty, 14, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft);
-            _accountsText.gameObject.AddComponent<LayoutElement>().minHeight = 22f;
+            _accountsText.GetComponent<LayoutElement>().minHeight = 22f;
 
             var summaryRow = new GameObject("SummaryWeatherRow", typeof(RectTransform), typeof(HorizontalLayoutGroup));
             summaryRow.transform.SetParent(modal, false);
@@ -532,21 +534,21 @@ namespace NeonDistrict.UI.Screens
             sr.childForceExpandWidth = true;
 
             _summaryText = ChineseUiStyleFactory.CreateText("Summary", summaryRow.transform, string.Empty, 14, ChineseUiStyleFactory.AccentAmber, TextAnchor.MiddleLeft, FontStyle.Bold);
-            _summaryText.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
+            _summaryText.GetComponent<LayoutElement>().flexibleWidth = 1f;
 
             _weatherStatusText = ChineseUiStyleFactory.CreateText("WeatherStatus", summaryRow.transform, "当前大气天气：晴朗黄昏", 14, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleRight, FontStyle.Bold);
-            _weatherStatusText.gameObject.AddComponent<LayoutElement>().preferredWidth = 260f;
+            _weatherStatusText.GetComponent<LayoutElement>().preferredWidth = 260f;
 
             _lastSettlementText = ChineseUiStyleFactory.CreateText("LastSettlement", modal, "理赔结算摘要：尚未发生修车或扣押赎回结算。", 13, ChineseUiStyleFactory.AccentEmerald, TextAnchor.MiddleLeft);
-            _lastSettlementText.gameObject.AddComponent<LayoutElement>().minHeight = 20f;
+            _lastSettlementText.GetComponent<LayoutElement>().minHeight = 20f;
 
             var listPanel = ChineseUiStyleFactory.CreatePanel("VehicleListPanel", modal, ChineseUiStyleFactory.PanelCardBg, ChineseUiStyleFactory.BorderSubtle);
             listPanel.gameObject.AddComponent<LayoutElement>().flexibleHeight = 1f;
-            ChineseUiStyleFactory.AddVerticalLayout(listPanel.gameObject, 14, 10f);
-            _listRoot = listPanel;
+            ChineseUiStyleFactory.AddVerticalLayout(listPanel.gameObject, 0, 0f);
+            _listRoot = ChineseUiStyleFactory.CreateScrollList("Vehicles", listPanel, 14, 10f);
 
             _statusText = ChineseUiStyleFactory.CreateText("GarageStatus", modal, "提示：损毁待修或警方扣押载具解除异常前禁止调度出库；高频连点已接入请求级幂等防重。", 14, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft);
-            _statusText.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
+            _statusText.GetComponent<LayoutElement>().minHeight = 24f;
         }
 
         private void RebuildVehicleRows()
@@ -554,7 +556,9 @@ namespace NeonDistrict.UI.Screens
             if (_listRoot == null) return;
             for (int i = _listRoot.childCount - 1; i >= 0; i--)
             {
-                Destroy(_listRoot.GetChild(i).gameObject);
+                var oldRow = _listRoot.GetChild(i).gameObject;
+                oldRow.SetActive(false);
+                Destroy(oldRow);
             }
             _rows.Clear();
 
@@ -580,10 +584,10 @@ namespace NeonDistrict.UI.Screens
                 var stateTxt = ChineseUiStyleFactory.CreateText("State", topLine.transform, string.Empty, 14, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleRight);
 
                 var statsTxt = ChineseUiStyleFactory.CreateText("Stats", card, string.Empty, 13, ChineseUiStyleFactory.TextSecondary, TextAnchor.MiddleLeft);
-                statsTxt.gameObject.AddComponent<LayoutElement>().minHeight = 18f;
+                statsTxt.GetComponent<LayoutElement>().minHeight = 18f;
 
                 var settlementPreviewTxt = ChineseUiStyleFactory.CreateText("SettlementPreview", card, string.Empty, 12, ChineseUiStyleFactory.AccentEmerald, TextAnchor.MiddleLeft);
-                settlementPreviewTxt.gameObject.AddComponent<LayoutElement>().minHeight = 18f;
+                settlementPreviewTxt.GetComponent<LayoutElement>().minHeight = 18f;
 
                 var btnRow = new GameObject("Actions", typeof(RectTransform), typeof(HorizontalLayoutGroup));
                 btnRow.transform.SetParent(card, false);

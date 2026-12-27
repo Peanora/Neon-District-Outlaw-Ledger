@@ -1,0 +1,16 @@
+{
+  "name": "NeonDistrictV22Tests",
+  "references": [
+    "NeonDistrict.Core",
+    "NeonDistrict.World",
+    "NeonDistrict.Gameplay",
+    "NeonDistrict.UI",
+    "Unity.InputSystem",
+    "UnityEngine.UI"
+  ],
+  "includePlatforms": [],
+  "autoReferenced": false,
+  "optionalUnityReferences": [
+    "TestAssemblies"
+  ]
+}

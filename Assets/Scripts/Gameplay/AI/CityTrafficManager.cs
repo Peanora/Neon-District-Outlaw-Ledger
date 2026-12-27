@@ -1,4 +1,6 @@
 using System.Collections.Generic;
+using NeonDistrict.Core.Models;
+using NeonDistrict.Gameplay.Vehicles;
 using NeonDistrict.World;
 using UnityEngine;
 
@@ -17,6 +19,8 @@ namespace NeonDistrict.Gameplay.AI
         public Vector3 LaneStart;
         public Vector3 LaneEnd;
         public Vector3 Direction;
+        public bool IsPlayerControlled { get; internal set; }
+        internal bool Parked;
     }
 
     public class CityTrafficManager : MonoBehaviour
@@ -37,9 +41,11 @@ namespace NeonDistrict.Gameplay.AI
         private RealisticAssetCatalog _catalog;
 
         // 4 main crossroads lanes within the 200m x 200m city (clear of ±94m perimeter roadblocks)
+        // Leave the starter and garage deployment corridor clear even when traffic queues.
+        private const float NorthboundX = -1.6f;
         private static readonly (Vector3 start, Vector3 end)[] LaneDefinitions =
         {
-            (new Vector3(4.0f, 0.04f, -76f), new Vector3(4.0f, 0.04f, 76f)),   // Northbound (+Z)
+            (new Vector3(NorthboundX, 0.04f, -76f), new Vector3(NorthboundX, 0.04f, 76f)), // Northbound (+Z)
             (new Vector3(-4.0f, 0.04f, 76f), new Vector3(-4.0f, 0.04f, -76f)), // Southbound (-Z)
             (new Vector3(-76f, 0.04f, -4.0f), new Vector3(76f, 0.04f, -4.0f)), // Eastbound (+X)
             (new Vector3(76f, 0.04f, 4.0f), new Vector3(-76f, 0.04f, 4.0f))    // Westbound (-X)
@@ -154,6 +160,56 @@ namespace NeonDistrict.Gameplay.AI
             return list.ToArray();
         }
 
+        internal bool IsTrafficVehicle(GameObject root)
+        {
+            foreach (var agent in _agents)
+                if (agent.Root == root) return true;
+            return false;
+        }
+
+        internal bool CanTakeOver(TrafficVehicleAgent agent)
+        {
+            if (!isActiveAndEnabled || agent == null || agent.IsPlayerControlled ||
+                !agent.Root || !agent.Root.activeInHierarchy || agent.Transform != agent.Root.transform ||
+                !agent.SelfCollider || !agent.SelfCollider.enabled || agent.SelfCollider.isTrigger) return false;
+            var car = agent.Root.GetComponent<RealisticVehicleController>();
+            return car ? car.isActiveAndEnabled && car.CanBeDriven && !car.IsPlayerControlled : !agent.Parked;
+        }
+
+        internal bool TryTakeOver(GameObject root, out RealisticVehicleController car)
+        {
+            car = null;
+            foreach (var agent in _agents)
+            {
+                if (agent.Root != root || !CanTakeOver(agent)) continue;
+                if (!root.TryGetComponent(out car))
+                {
+                    car = root.AddComponent<RealisticVehicleController>();
+                    car.Initialize(new VehicleConfig
+                    {
+                        Id = "traffic_" + root.name, DisplayName = "街头车辆", VehicleClass = "Sedan",
+                        MaxDurability = 100, TopSpeed = 34, Acceleration = 12, Handling = 1, NitroCapacity = 50
+                    }, null, initialState: VehicleState.StreetInUse);
+                }
+                agent.IsPlayerControlled = true;
+                agent.CurrentSpeed = 0f;
+                agent.IsYielding = false;
+                return true;
+            }
+            return false;
+        }
+
+        internal void Release(GameObject root)
+        {
+            foreach (var agent in _agents)
+            {
+                if (agent.Root != root || !agent.IsPlayerControlled) continue;
+                agent.IsPlayerControlled = false;
+                // The car can be far off its original lane. Leave it parked and available here.
+                agent.Parked = true;
+            }
+        }
+
         private void FixedUpdate()
         {
             if (IsPaused || Time.timeScale <= 0f || _agents.Count == 0) return;
@@ -168,7 +224,8 @@ namespace NeonDistrict.Gameplay.AI
 
         private void UpdateTrafficAgent(TrafficVehicleAgent agent, float dt)
         {
-            if (agent == null || agent.Transform == null) return;
+            if (agent == null || !agent.Transform || !agent.Transform.gameObject.activeInHierarchy ||
+                agent.IsPlayerControlled || agent.Parked) return;
 
             bool blocked = IsPathBlocked(agent);
             if (blocked && !agent.IsYielding)

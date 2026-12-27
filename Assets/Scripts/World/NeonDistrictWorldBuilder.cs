@@ -69,6 +69,7 @@ namespace NeonDistrict.World
             result.RainAnchor = CreateAnchor(root.transform, "Weather_RainAnchor", new Vector3(0f, 15f, 0f));
             var weatherController = root.AddComponent<DynamicWeatherLightingController>();
             weatherController.AutoDiscoverWorldTargets(root);
+            weatherController.BindWorldMaterials(result);
             weatherController.Initialize(catalog, result.RainAnchor, WeatherMode.ClearDusk);
             result.WeatherController = weatherController;
             ConfigureEnvironmentLighting(catalog);
@@ -98,7 +99,6 @@ namespace NeonDistrict.World
             var weather = DynamicWeatherLightingController.Instance;
             if (weather && weather.ActiveSkyboxMaterial && RenderSettings.skybox == weather.ActiveSkyboxMaterial)
             {
-                RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Skybox;
                 return;
             }
             if (catalog == null)
@@ -139,8 +139,7 @@ namespace NeonDistrict.World
             var roadBase = GameObject.CreatePrimitive(PrimitiveType.Cube);
             roadBase.name = "AsphaltRoadbed_200x200";
             roadBase.transform.SetParent(infra, false);
-            roadBase.transform.position = new Vector3(0f, -0.5f, 0f);
-            roadBase.transform.localScale = new Vector3(WorldSize, 1f, WorldSize);
+            ConfigureRoadbed(roadBase.transform);
             roadBase.GetComponent<Renderer>().sharedMaterial = asphaltMat;
 
             // 4 quadrant raised sidewalk slabs (y top = SidewalkHeight, clean separation from y=0 asphalt per G3D-19)
@@ -180,6 +179,21 @@ namespace NeonDistrict.World
                 curbZ.GetComponent<Renderer>().sharedMaterial = curbMat;
             }
 
+        }
+
+        private static void ConfigureRoadbed(Transform bed)
+        {
+            bed.SetLocalPositionAndRotation(Vector3.down * .5f, Quaternion.identity);
+            bed.localScale = new Vector3(WorldSize, 1f, WorldSize);
+            if (!bed.TryGetComponent<BoxCollider>(out var surface))
+                surface = bed.gameObject.AddComponent<BoxCollider>();
+            // Only the unit cube should support vehicles, even after rebaking.
+            foreach (var other in bed.GetComponents<Collider>())
+                if (other != surface && !other.isTrigger) other.enabled = false;
+            surface.center = Vector3.zero;
+            surface.size = Vector3.one;
+            surface.isTrigger = false;
+            surface.enabled = true;
         }
 
         private static void CreateVisualBox(Transform parent, string name, Vector3 pos, Vector3 scale, Material mat)

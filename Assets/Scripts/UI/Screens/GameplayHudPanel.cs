@@ -5,6 +5,7 @@ using NeonDistrict.Core;
 using NeonDistrict.Core.Contracts;
 using NeonDistrict.Core.Economy;
 using NeonDistrict.Core.Models;
+using NeonDistrict.Gameplay.Combat;
 using NeonDistrict.Gameplay.Player;
 using NeonDistrict.UI.Core;
 using NeonDistrict.World;
@@ -28,6 +29,12 @@ namespace NeonDistrict.UI.Screens
         private GameDomainSession _boundSession;
         private bool _built;
         private bool _onboardingDismissed;
+        private WeaponCombatController _combat;
+        private Camera _worldCamera;
+        private FloatingDamagePresenter _damage;
+        private readonly RectTransform[] _arms = new RectTransform[4];
+        private Text _hitMarker;
+        private float _hitUntil;
 
         // Minimap
         private RectTransform _radarFieldRt;
@@ -255,6 +262,8 @@ namespace NeonDistrict.UI.Screens
             ApplyWeatherAndAlertDisplay(snapshot);
 
             // Driving Telemetry (auto-appear when driving)
+            if (snapshot.IsDriving && !_drivingPanelRoot.activeSelf)
+                ClearCombatFeedback();
             _drivingPanelRoot.SetActive(snapshot.IsDriving);
             if (snapshot.IsDriving)
             {
@@ -271,6 +280,10 @@ namespace NeonDistrict.UI.Screens
             // Context Prompt
             bool hasPrompt = !string.IsNullOrWhiteSpace(snapshot.ContextPromptAction);
             _contextPromptRoot.SetActive(hasPrompt);
+            if (!hasPrompt)
+            {
+                _contextKeyText.text = _contextActionText.text = string.Empty;
+            }
             if (hasPrompt)
             {
                 string keyLabel = string.IsNullOrWhiteSpace(snapshot.ContextPromptKey) ? "E" : snapshot.ContextPromptKey;
@@ -294,7 +307,7 @@ namespace NeonDistrict.UI.Screens
             if (!_built || !IsVisible) return;
 
             bool dirty = false;
-            if (_boundPlayer != null)
+            if (_boundPlayer != null && !_snapshot.IsDriving)
             {
                 _snapshot.PlayerWorldPosition = _boundPlayer.transform.position;
                 _snapshot.PlayerYawDegrees = _boundPlayer.transform.eulerAngles.y;
@@ -359,13 +372,80 @@ namespace NeonDistrict.UI.Screens
             }
         }
 
+        public void BindCombatFeedback(WeaponCombatController source, Camera worldCamera)
+        {
+            if (source && source == _combat && worldCamera == _worldCamera) return;
+            if (_combat) _combat.FeedbackPublished -= OnCombatFeedback;
+            ClearCombatFeedback();
+            _worldCamera = source ? worldCamera : null;
+            _combat = source;
+            if (_combat) _combat.FeedbackPublished += OnCombatFeedback;
+        }
+
+        private void OnCombatFeedback(CombatFeedback feedback)
+        {
+            if (!_built || !isActiveAndEnabled || _snapshot.IsDriving ||
+                !feedback.Fired || !feedback.HitEnemy || feedback.ActualDamage <= 0) return;
+            _hitUntil = Time.unscaledTime + .18f;
+            _hitMarker.gameObject.SetActive(true);
+            _damage.TryShow(feedback, _worldCamera);
+        }
+
+        private void LateUpdate()
+        {
+            if (!_built) return;
+            SetSpread(_combat && !_snapshot.IsDriving ? _combat.CurrentRecoil : 0);
+            if (_hitMarker.gameObject.activeSelf && Time.unscaledTime >= _hitUntil)
+                _hitMarker.gameObject.SetActive(false);
+        }
+
+        private void ClearCombatFeedback()
+        {
+            if (!_built) return;
+            _damage.Clear();
+            _hitMarker.gameObject.SetActive(false);
+            SetSpread(0);
+        }
+
+        private void OnDisable() => ClearCombatFeedback();
+
+        private void OnDestroy()
+        {
+            if (_combat) _combat.FeedbackPublished -= OnCombatFeedback;
+        }
+
+        private void SetSpread(float recoil)
+        {
+            float radius = 12f + recoil * 3f;
+            _arms[0].anchoredPosition = Vector2.left * radius;
+            _arms[1].anchoredPosition = Vector2.right * radius;
+            _arms[2].anchoredPosition = Vector2.up * radius;
+            _arms[3].anchoredPosition = Vector2.down * radius;
+        }
+
         private void BuildCenterCrosshair()
         {
+            _damage = gameObject.GetComponent<FloatingDamagePresenter>() ?? gameObject.AddComponent<FloatingDamagePresenter>();
+            for (int i = 0; i < _arms.Length; i++)
+            {
+                var arm = ChineseUiStyleFactory.CreatePanel($"CrosshairArm{i}", transform, Color.white);
+                arm.anchorMin = arm.anchorMax = Vector2.one * .5f;
+                arm.sizeDelta = i < 2 ? new Vector2(9, 2) : new Vector2(2, 9);
+                arm.GetComponent<Image>().raycastTarget = false;
+                arm.gameObject.AddComponent<Shadow>();
+                _arms[i] = arm;
+            }
+            SetSpread(0);
             var dot = ChineseUiStyleFactory.CreatePanel("CrosshairDot", transform, new Color(1f, 1f, 1f, 0.72f));
             dot.anchorMin = new Vector2(0.5f, 0.5f);
             dot.anchorMax = new Vector2(0.5f, 0.5f);
             dot.sizeDelta = new Vector2(5f, 5f);
             dot.GetComponent<Image>().raycastTarget = false;
+            _hitMarker = ChineseUiStyleFactory.CreateText("HitMarker", transform, "×", 38,
+                ChineseUiStyleFactory.AccentCrimson, TextAnchor.MiddleCenter, FontStyle.Bold);
+            _hitMarker.rectTransform.sizeDelta = new Vector2(64, 64);
+            _hitMarker.gameObject.AddComponent<Outline>();
+            _hitMarker.gameObject.SetActive(false);
         }
 
         private void BuildRadarMinimap()

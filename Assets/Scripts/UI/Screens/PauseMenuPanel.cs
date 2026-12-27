@@ -67,10 +67,10 @@ namespace NeonDistrict.UI.Screens
             modal.anchorMax = new Vector2(0.86f, 0.88f);
             modal.offsetMin = Vector2.zero;
             modal.offsetMax = Vector2.zero;
-            ChineseUiStyleFactory.AddVerticalLayout(modal.gameObject, 24, 14f);
+            ChineseUiStyleFactory.AddVerticalLayout(modal.gameObject, 24, 14f).childControlHeight = true;
 
             var header = ChineseUiStyleFactory.CreateText("PauseTitle", modal, "游戏已暂停  //  系统设置与多槽位存读档", 24, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft, FontStyle.Bold);
-            header.gameObject.AddComponent<LayoutElement>().minHeight = 34f;
+            header.GetComponent<LayoutElement>().minHeight = 34f;
 
             // Body two columns
             var body = new GameObject("BodyColumns", typeof(RectTransform), typeof(HorizontalLayoutGroup));
@@ -87,10 +87,10 @@ namespace NeonDistrict.UI.Screens
 
             // Left column: Settings
             var settingsCol = ChineseUiStyleFactory.CreatePanel("SettingsColumn", body.transform, ChineseUiStyleFactory.PanelCardBg, ChineseUiStyleFactory.BorderSubtle);
-            ChineseUiStyleFactory.AddVerticalLayout(settingsCol.gameObject, 16, 12f);
+            ChineseUiStyleFactory.AddVerticalLayout(settingsCol.gameObject, 16, 12f).childControlHeight = true;
 
             var setTitle = ChineseUiStyleFactory.CreateText("SettingsHeader", settingsCol, "操控与音画设置", 18, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft, FontStyle.Bold);
-            setTitle.gameObject.AddComponent<LayoutElement>().minHeight = 26f;
+            setTitle.GetComponent<LayoutElement>().minHeight = 26f;
 
             _sensitivitySlider = ChineseUiStyleFactory.CreateSliderRow(
                 "PauseSensitivity", settingsCol, "镜头灵敏度", 0.2f, 3.0f, _settings.MouseSensitivity,
@@ -114,7 +114,7 @@ namespace NeonDistrict.UI.Screens
                 out _volumeValueText);
 
             var qualTitle = ChineseUiStyleFactory.CreateText("QualityTitle", settingsCol, "画质预设", 15, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft);
-            qualTitle.gameObject.AddComponent<LayoutElement>().minHeight = 22f;
+            qualTitle.GetComponent<LayoutElement>().minHeight = 22f;
 
             var qualBar = new GameObject("QualityButtons", typeof(RectTransform), typeof(HorizontalLayoutGroup));
             qualBar.transform.SetParent(settingsCol, false);
@@ -137,7 +137,7 @@ namespace NeonDistrict.UI.Screens
 
             _weatherStatusText = ChineseUiStyleFactory.CreateText(
                 "WeatherModeStatus", settingsCol, "大气天气模式：当前【晴朗黄昏】  (实机按 F6 切换)", 14, ChineseUiStyleFactory.AccentAmber, TextAnchor.MiddleLeft, FontStyle.Bold);
-            _weatherStatusText.gameObject.AddComponent<LayoutElement>().minHeight = 22f;
+            _weatherStatusText.GetComponent<LayoutElement>().minHeight = 22f;
 
             var weatherBar = new GameObject("WeatherButtons", typeof(RectTransform), typeof(HorizontalLayoutGroup));
             weatherBar.transform.SetParent(settingsCol, false);
@@ -155,10 +155,10 @@ namespace NeonDistrict.UI.Screens
 
             // Right column: Manual Multi-slot Save / Load
             var saveCol = ChineseUiStyleFactory.CreatePanel("SaveLoadColumn", body.transform, ChineseUiStyleFactory.PanelCardBg, ChineseUiStyleFactory.BorderSubtle);
-            ChineseUiStyleFactory.AddVerticalLayout(saveCol.gameObject, 16, 10f);
+            ChineseUiStyleFactory.AddVerticalLayout(saveCol.gameObject, 16, 10f).childControlHeight = true;
 
             var saveTitle = ChineseUiStyleFactory.CreateText("SaveHeader", saveCol, "手动多槽位存读档", 18, ChineseUiStyleFactory.AccentAmber, TextAnchor.MiddleLeft, FontStyle.Bold);
-            saveTitle.gameObject.AddComponent<LayoutElement>().minHeight = 26f;
+            saveTitle.GetComponent<LayoutElement>().minHeight = 26f;
 
             for (int i = 0; i < 3; i++)
             {
@@ -167,7 +167,7 @@ namespace NeonDistrict.UI.Screens
             }
 
             _statusText = ChineseUiStyleFactory.CreateText("PauseStatus", modal, "按 ESC 可随时恢复游玩", 14, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft);
-            _statusText.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
+            _statusText.GetComponent<LayoutElement>().minHeight = 24f;
 
             // Footer buttons
             var footer = new GameObject("FooterActions", typeof(RectTransform), typeof(HorizontalLayoutGroup));
@@ -196,11 +196,11 @@ namespace NeonDistrict.UI.Screens
             ChineseUiStyleFactory.AddVerticalLayout(row.gameObject, 10, 6f);
 
             var info = ChineseUiStyleFactory.CreateText("SlotInfo", row, $"存档槽位 {slotIndex} · 空槽位", 14, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft);
-            info.rectTransform.sizeDelta = new Vector2(0f, 22f);
+            info.GetComponent<LayoutElement>().minHeight = 22f;
 
             var btns = new GameObject("SlotBtns", typeof(RectTransform), typeof(HorizontalLayoutGroup));
             btns.transform.SetParent(row, false);
-            btns.GetComponent<RectTransform>().sizeDelta = new Vector2(0f, 34f);
+            btns.AddComponent<LayoutElement>().minHeight = 34f;
             var h = btns.GetComponent<HorizontalLayoutGroup>();
             h.spacing = 10f;
             h.childControlWidth = true;

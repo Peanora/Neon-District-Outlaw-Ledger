@@ -7,31 +7,42 @@ using UnityEngine.Rendering.Universal;
 
 namespace NeonDistrict.World
 {
-#if UNITY_EDITOR
-    // Resolve built-in shader references with the importing editor's own shader table.
-    internal sealed class WeatherSkyboxImporter : UnityEditor.AssetPostprocessor
+    public static class NeonDistrictStreetLayout
     {
-        internal const string DuskPath = "Assets/Settings/NeonDistrictDuskSkybox.mat";
-        internal const string RainPath = "Assets/Settings/NeonDistrictRainSkybox.mat";
-
-        private static void OnPostprocessAllAssets(string[] imported, string[] deleted,
-            string[] moved, string[] movedFrom, bool didDomainReload)
+        public static bool EnsureBuildingGrounding(Transform buildingRoot, Bounds facadeWorldBounds)
         {
-            foreach (var path in new[] { DuskPath, RainPath })
+            if (!buildingRoot)
             {
-                if (!didDomainReload && Array.IndexOf(imported, path) < 0) continue;
-                var sky = UnityEditor.AssetDatabase.LoadAssetAtPath<Material>(path);
-                if (!sky || UnityEditor.EditorUtility.IsDirty(sky) ||
-                    (sky.shader && sky.shader.name == "Skybox/Panoramic")) continue;
-                var panoramic = Shader.Find("Skybox/Panoramic");
-                if (!panoramic) throw new InvalidOperationException("Skybox/Panoramic is unavailable.");
-                sky.shader = panoramic;
-                UnityEditor.EditorUtility.SetDirty(sky);
-                UnityEditor.AssetDatabase.SaveAssetIfDirty(sky);
+                Debug.LogWarning("Building grounding skipped: missing root");
+                return false;
             }
+
+            var size = facadeWorldBounds.size;
+            if (!float.IsFinite(facadeWorldBounds.center.sqrMagnitude) ||
+                !float.IsFinite(size.sqrMagnitude) || Mathf.Min(size.x, size.y, size.z) < .01f)
+            {
+                Debug.LogWarning("Building grounding skipped: invalid facade bounds", buildingRoot);
+                return false;
+            }
+
+            // Keep the original lot grade for custom sites. The builder remeasures in
+            // local space to avoid widening rotated facades or including existing solids.
+            float groundY = buildingRoot.position.y;
+            if (NeonDistrictWorldBuilder.IsDistrictBuilding(buildingRoot))
+                groundY = NeonDistrictWorldBuilder.SidewalkHeight;
+            else if (buildingRoot.parent && buildingRoot.parent.name == "PerimeterEnclosure")
+                groundY = 0f;
+            else if (buildingRoot.Find("GroundBase") is Transform plinth &&
+                     plinth.TryGetComponent<MeshRenderer>(out var foundation) && foundation.bounds.size.y > 0f)
+                groundY = foundation.bounds.min.y + .005f; // Undo the builder's contact inset.
+            if (facadeWorldBounds.max.y <= groundY)
+            {
+                Debug.LogWarning("Building grounding skipped: facade below ground", buildingRoot);
+                return false;
+            }
+            return NeonDistrictWorldBuilder.EnsureBuildingGrounding(buildingRoot, groundY);
         }
     }
-#endif
 
     [Serializable]
     public struct WeatherLightingState
@@ -65,6 +76,8 @@ namespace NeonDistrict.World
         {
             public Light Light;
             public float BaseIntensity;
+            public Color BaseColor;
+            public float BaseRange;
         }
 
         private struct RoadMaterialEntry
@@ -72,6 +85,7 @@ namespace NeonDistrict.World
             public Material Material;
             public Color DryBaseColor;
             public float DrySmoothness;
+            public float DryBumpScale;
         }
 
         public static DynamicWeatherLightingController Instance { get; private set; }
@@ -79,6 +93,9 @@ namespace NeonDistrict.World
         private readonly List<NeonMaterialEntry> _neonMaterials = new List<NeonMaterialEntry>();
         private readonly List<StreetlightEntry> _streetlights = new List<StreetlightEntry>();
         private readonly List<RoadMaterialEntry> _roadMaterials = new List<RoadMaterialEntry>();
+        private readonly Dictionary<Material, Material> _copies = new Dictionary<Material, Material>();
+        private readonly List<(Renderer renderer, int slot, Material source)> _bindings = new();
+        private readonly List<(Material source, Material copy)> _windows = new();
 
         private RealisticAssetCatalog _catalog;
         private WeatherPresetConfig _duskPreset;
@@ -103,6 +120,8 @@ namespace NeonDistrict.World
         private int _nextProbe;
 
         private bool _initialized;
+        private Color _sky, _equator, _ground;
+        private AmbientMode _duskAmbientMode;
         private float _blendStart;
         private float _blendTarget;
         private float _transitionElapsed;
@@ -141,6 +160,15 @@ namespace NeonDistrict.World
 
         private void OnDestroy()
         {
+            foreach (var (renderer, slot, source) in _bindings)
+            {
+                if (!renderer) continue;
+                var slots = renderer.sharedMaterials;
+                if (slot >= slots.Length || slots[slot] != _copies[source]) continue;
+                slots[slot] = source;
+                renderer.sharedMaterials = slots;
+            }
+            foreach (var copy in _copies.Values) Release(copy);
             if (Instance == this)
             {
                 Instance = null;
@@ -174,10 +202,6 @@ namespace NeonDistrict.World
             if (_nightPreset == null) _nightPreset = CreateDefaultNightPreset();
 
             EnsureDirectionalLight();
-#if UNITY_EDITOR
-            if (!duskSkybox) duskSkybox = UnityEditor.AssetDatabase.LoadAssetAtPath<Material>(WeatherSkyboxImporter.DuskPath);
-            if (!rainSkybox) rainSkybox = UnityEditor.AssetDatabase.LoadAssetAtPath<Material>(WeatherSkyboxImporter.RainPath);
-#endif
             EnsureRainParticleSystem();
             EnsureRainAudioSources();
 
@@ -187,6 +211,18 @@ namespace NeonDistrict.World
             }
 
             Instance = this;
+            if (_initialized && IsTransitioning)
+            {
+                ApplyBlend(RainNightBlend, allowGiUpdate: false);
+                return;
+            }
+            if (!_initialized)
+            {
+                _duskAmbientMode = RenderSettings.ambientMode;
+                _sky = RenderSettings.ambientSkyColor;
+                _equator = RenderSettings.ambientEquatorColor;
+                _ground = RenderSettings.ambientGroundColor;
+            }
             _initialized = true;
             SetWeather(initialMode, transitionDurationSeconds: 0f, immediate: true);
         }
@@ -284,7 +320,9 @@ namespace NeonDistrict.World
             _streetlights.Add(new StreetlightEntry
             {
                 Light = light,
-                BaseIntensity = Mathf.Max(1f, baseIntensity)
+                BaseIntensity = Mathf.Max(1f, baseIntensity),
+                BaseColor = light.color,
+                BaseRange = light.range
             });
         }
 
@@ -301,11 +339,15 @@ namespace NeonDistrict.World
             Color dryColor = material.HasProperty("_BaseColor")
                 ? material.GetColor("_BaseColor")
                 : new Color(0.75f, 0.76f, 0.78f);
+            float dryBumpScale = material.HasProperty("_BumpScale")
+                ? material.GetFloat("_BumpScale")
+                : 1.0f;
             _roadMaterials.Add(new RoadMaterialEntry
             {
                 Material = material,
                 DryBaseColor = dryColor,
-                DrySmoothness = Mathf.Clamp01(drySmoothness)
+                DrySmoothness = Mathf.Clamp01(drySmoothness),
+                DryBumpScale = dryBumpScale
             });
         }
 
@@ -313,12 +355,22 @@ namespace NeonDistrict.World
         {
             if (anchor == null) return;
             _rainAnchor = anchor;
-            if (_rainParticles != null && _rainParticles.transform.parent != _rainAnchor)
-            {
-                _rainParticles.transform.SetParent(_rainAnchor, false);
-                _rainParticles.transform.localPosition = Vector3.zero;
-            }
+            if (!_initialized) return;
+            EnsureRainParticleSystem();
+            ApplyRainParticles(CurrentState.RainParticleRate);
         }
+
+        public void BindWorldMaterials(WorldBuildResult world)
+        {
+            if (world.AsphaltMaterial && _copies.TryGetValue(world.AsphaltMaterial, out var road))
+                world.AsphaltMaterial = road;
+            var neon = world.NeonEmissiveMaterials;
+            for (int i = 0; i < neon.Count; i++)
+                if (neon[i] && _copies.TryGetValue(neon[i], out var copy)) neon[i] = copy;
+        }
+
+        private static bool Contains(string value, string token) =>
+            value.IndexOf(token, StringComparison.OrdinalIgnoreCase) >= 0;
 
         public void AutoDiscoverWorldTargets(GameObject worldRoot)
         {
@@ -338,24 +390,40 @@ namespace NeonDistrict.World
             {
                 var r = renderers[i];
                 if (r == null) continue;
-                var mat = r.sharedMaterial;
-                if (mat == null) continue;
-
-                if (r.name.IndexOf("Asphalt", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    mat.name.IndexOf("Asphalt", StringComparison.OrdinalIgnoreCase) >= 0)
+                var slots = r.sharedMaterials;
+                bool changed = false;
+                for (int slot = 0; slot < slots.Length; slot++)
                 {
-                    float drySmooth = mat.HasProperty("_Smoothness") ? mat.GetFloat("_Smoothness") : 0.28f;
-                    RegisterRoadMaterial(mat, drySmooth);
+                    var source = slots[slot];
+                    if (!source || _copies.ContainsValue(source)) continue;
+                    bool road = Contains(r.name, "Asphalt") || Contains(source.name, "Asphalt");
+                    bool neon = Contains(source.name, "Neon") || Contains(source.name, "LaneMarkings") ||
+                        Contains(r.name, "Lightbox") || Contains(r.name, "LampHead");
+                    bool window = Contains(source.name, "Window") || Contains(r.name, "Window") ||
+                        Contains(source.name, "Glass");
+                    if (window)
+                        for (var parent = r.transform; parent; parent = parent.parent)
+                            if (parent.name.StartsWith("Vehicle_", StringComparison.Ordinal)) window = false;
+                    if (!road && (!(neon || window) || !source.HasProperty("_EmissionColor"))) continue;
+                    if (!_copies.TryGetValue(source, out var mat))
+                    {
+                        mat = new Material(source) { name = source.name + " (Weather)" };
+                        _copies.Add(source, mat);
+                        if (road)
+                            RegisterRoadMaterial(mat, mat.HasProperty("_Smoothness") ? mat.GetFloat("_Smoothness") : .28f);
+                        else if (neon)
+                        {
+                            Color em = mat.GetColor("_EmissionColor");
+                            float peak = em.maxColorComponent;
+                            RegisterNeonMaterial(mat, peak > .01f ? em / peak : Color.cyan, peak > .01f ? peak : 3);
+                        }
+                        else _windows.Add((source, mat));
+                    }
+                    _bindings.Add((r, slot, source));
+                    slots[slot] = mat;
+                    changed = true;
                 }
-                else if (mat.name.IndexOf("Neon", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                         mat.name.IndexOf("LaneMarkings", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    Color em = mat.HasProperty("_EmissionColor") ? mat.GetColor("_EmissionColor") : Color.cyan;
-                    float maxComp = Mathf.Max(em.r, Mathf.Max(em.g, em.b));
-                    float baseInt = maxComp > 0.01f ? maxComp : 3.0f;
-                    Color baseCol = maxComp > 0.01f ? em / maxComp : Color.cyan;
-                    RegisterNeonMaterial(mat, baseCol, baseInt);
-                }
+                if (changed) r.sharedMaterials = slots;
             }
         }
 
@@ -504,7 +572,8 @@ namespace NeonDistrict.World
             float neonMult = Mathf.Lerp((float)_duskPreset.NeonEmissionMultiplier, (float)_nightPreset.NeonEmissionMultiplier, t);
             float streetMult = Mathf.Lerp((float)_duskPreset.StreetlightIntensityMultiplier, (float)_nightPreset.StreetlightIntensityMultiplier, t);
             float rainRate = Mathf.Lerp((float)_duskPreset.RainParticleRate, (float)_nightPreset.RainParticleRate, t);
-            float roadSmooth = Mathf.Lerp((float)_duskPreset.RoadWetnessSmoothness, (float)_nightPreset.RoadWetnessSmoothness, t);
+            float nightRoadSmooth = Mathf.Clamp((float)_nightPreset.RoadWetnessSmoothness, 0.72f, 0.82f);
+            float roadSmooth = Mathf.Lerp((float)_duskPreset.RoadWetnessSmoothness, nightRoadSmooth, t);
             float rainVol = Mathf.Lerp((float)_duskPreset.AmbientRainVolume, (float)_nightPreset.AmbientRainVolume, t);
 
             // Smooth skybox exposure curve with subtle midpoint dip to mask HDRI texture swap cleanly
@@ -518,7 +587,18 @@ namespace NeonDistrict.World
             ApplySkybox(t, skyboxExposure, allowGiUpdate);
             if (allowGiUpdate) _nextProbe = 0;
             ApplyNeonMaterials(neonMult);
-            ApplyStreetlights(streetMult);
+            ApplyStreetlights(streetMult, t);
+            foreach (var (source, copy) in _windows)
+            {
+                if (!source || !copy) continue;
+                if (t <= 0) copy.CopyPropertiesFromMaterial(source);
+                else
+                {
+                    copy.EnableKeyword("_EMISSION");
+                    copy.SetColor("_EmissionColor", Color.Lerp(source.GetColor("_EmissionColor"),
+                        new Color(1.65f, .98f, .48f), t));
+                }
+            }
             ApplyRoadWetness(t, roadSmooth);
             ApplyRainParticles(rainRate);
             ApplyRainAudio(rainVol);
@@ -595,7 +675,7 @@ namespace NeonDistrict.World
             if (_directionalLight == null) return;
 
             Color duskColor = new Color(1.0f, 0.80f, 0.58f);
-            Color nightColor = new Color(0.46f, 0.66f, 1.0f);
+            Color nightColor = new Color(0.38f, 0.60f, 1.0f);
             _directionalLight.color = Color.Lerp(duskColor, nightColor, t);
             _directionalLight.intensity = intensity;
             _directionalLight.transform.rotation = Quaternion.Slerp(
@@ -606,7 +686,10 @@ namespace NeonDistrict.World
 
         private void ApplyAmbientAndFog(float t, float ambientIntensity, float fogDensity)
         {
-            RenderSettings.ambientMode = AmbientMode.Skybox;
+            RenderSettings.ambientMode = t > 0 ? AmbientMode.Trilight : _duskAmbientMode;
+            RenderSettings.ambientSkyColor = Color.Lerp(_sky, new Color(.19f, .27f, .46f), t);
+            RenderSettings.ambientEquatorColor = Color.Lerp(_equator, new Color(.13f, .16f, .26f), t);
+            RenderSettings.ambientGroundColor = Color.Lerp(_ground, new Color(.06f, .06f, .10f), t);
             RenderSettings.ambientIntensity = ambientIntensity;
 
             RenderSettings.fog = true;
@@ -630,26 +713,44 @@ namespace NeonDistrict.World
             }
         }
 
-        private void ApplyStreetlights(float multiplier)
+        private void ApplyStreetlights(float multiplier, float t)
         {
             for (int i = 0; i < _streetlights.Count; i++)
             {
                 var entry = _streetlights[i];
                 if (entry.Light == null) continue;
                 entry.Light.intensity = entry.BaseIntensity * multiplier;
+                if (entry.Light.name.StartsWith("StreetLamp", StringComparison.Ordinal))
+                {
+                    entry.Light.color = Color.Lerp(entry.BaseColor, new Color(1f, .57f, .21f), t);
+                    entry.Light.range = entry.BaseRange * Mathf.Lerp(1, 1.18f, t);
+                }
             }
         }
 
         private void ApplyRoadWetness(float t, float smoothness)
         {
-            float clampedSmoothness = Mathf.Clamp01(smoothness);
+            float blend = Mathf.Clamp01(t);
+            float wetSmoothness = _nightPreset != null
+                ? Mathf.Clamp((float)_nightPreset.RoadWetnessSmoothness, 0.72f, 0.82f)
+                : Mathf.Clamp(smoothness, 0.72f, 0.82f);
             for (int i = 0; i < _roadMaterials.Count; i++)
             {
                 var entry = _roadMaterials[i];
                 if (entry.Material == null) continue;
                 if (entry.Material.HasProperty("_Smoothness"))
                 {
-                    entry.Material.SetFloat("_Smoothness", clampedSmoothness);
+                    float targetSmoothness = blend >= 1f
+                        ? wetSmoothness
+                        : Mathf.Lerp(entry.DrySmoothness, wetSmoothness, blend);
+                    entry.Material.SetFloat("_Smoothness", Mathf.Clamp01(targetSmoothness));
+                }
+                if (entry.Material.HasProperty("_BumpScale"))
+                {
+                    float targetBumpScale = blend >= 1f
+                        ? 0.24f
+                        : Mathf.Lerp(entry.DryBumpScale, 0.24f, blend);
+                    entry.Material.SetFloat("_BumpScale", targetBumpScale);
                 }
                 if (entry.Material.HasProperty("_BaseColor"))
                 {
@@ -658,14 +759,15 @@ namespace NeonDistrict.World
                         entry.DryBaseColor.g * 0.66f,
                         entry.DryBaseColor.b * 0.74f,
                         entry.DryBaseColor.a);
-                    entry.Material.SetColor("_BaseColor", Color.Lerp(entry.DryBaseColor, wetColor, t));
+                    entry.Material.SetColor("_BaseColor", Color.Lerp(entry.DryBaseColor, wetColor, blend));
                 }
             }
         }
 
         private void ApplyRainParticles(float rate)
         {
-            if (_rainParticles == null) return;
+            if (!_rainParticles || !_rainAnchor || _rainParticles.transform.parent != _rainAnchor)
+                EnsureRainParticleSystem();
             var emission = _rainParticles.emission;
             emission.rateOverTime = rate;
             emission.enabled = rate > 0.5f;
@@ -677,9 +779,9 @@ namespace NeonDistrict.World
                     _rainParticles.Play();
                 }
             }
-            else if (_rainParticles.isPlaying && _rainParticles.particleCount == 0)
+            else if (!_rainParticles.isStopped || _rainParticles.particleCount > 0)
             {
-                _rainParticles.Stop(withChildren: true, ParticleSystemStopBehavior.StopEmitting);
+                _rainParticles.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
             }
         }
 
@@ -773,20 +875,44 @@ namespace NeonDistrict.World
                 _rainAnchor = anchorGo.transform;
             }
 
-            if (_rainParticles != null) return;
+            var baked = _rainAnchor.Find("Weather_RainParticles");
+            if (!baked && _rainParticles)
+            {
+                baked = _rainParticles.transform;
+                baked.SetParent(_rainAnchor, false);
+            }
+            if (baked)
+            {
+                baked.SetLocalPositionAndRotation(Vector3.zero, Quaternion.identity);
+                baked.localScale = Vector3.one;
+            }
+            if (_rainParticles && _rainParticles.transform == baked &&
+                _rainParticles.TryGetComponent<ParticleSystemRenderer>(out var current))
+            {
+                _rainParticles.gameObject.SetActive(true);
+                ConfigureRainRenderer(current);
+                return;
+            }
 
-            var psGo = new GameObject("Weather_RainParticles");
-            psGo.transform.SetParent(_rainAnchor, false);
-            psGo.transform.localPosition = Vector3.zero;
+            if (_rainParticles && _rainParticles.transform != baked)
+                _rainParticles.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
+            var psGo = baked ? baked.gameObject : new GameObject("Weather_RainParticles");
+            if (!baked) psGo.transform.SetParent(_rainAnchor, false);
+            psGo.SetActive(true);
 
-            _rainParticles = psGo.AddComponent<ParticleSystem>();
+            if (!psGo.TryGetComponent(out ParticleSystem particles) || !particles)
+                particles = psGo.AddComponent<ParticleSystem>();
+            if (!particles) throw new InvalidOperationException("Unable to create Weather_RainParticles particle system.");
+            _rainParticles = particles;
+            _rainParticles.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
             var main = _rainParticles.main;
             main.loop = true;
             main.playOnAwake = false;
+            main.useUnscaledTime = true;
             main.simulationSpace = ParticleSystemSimulationSpace.World;
             main.startLifetime = 0.85f;
-            main.startSpeed = 24f;
-            main.startSize = 0.06f;
+            main.startSpeed = 0f;
+            main.startSize = new ParticleSystem.MinMaxCurve(.009f, .018f);
             main.startColor = new Color(0.75f, 0.90f, 1.0f, 0.55f);
             main.maxParticles = 1600;
             main.gravityModifier = 0.2f;
@@ -808,19 +934,21 @@ namespace NeonDistrict.World
             velocity.z = new ParticleSystem.MinMaxCurve(-1.0f, 1.0f);
 
             var renderer = psGo.GetComponent<ParticleSystemRenderer>();
-            if (renderer != null)
-            {
-                renderer.renderMode = ParticleSystemRenderMode.Stretch;
-                renderer.lengthScale = 7.5f;
-                renderer.velocityScale = 0.08f;
-                renderer.shadowCastingMode = ShadowCastingMode.Off;
-                renderer.receiveShadows = false;
+            if (!renderer) renderer = psGo.AddComponent<ParticleSystemRenderer>();
+            ConfigureRainRenderer(renderer);
+        }
+
+        private void ConfigureRainRenderer(ParticleSystemRenderer renderer)
+        {
+            renderer.enabled = true;
+            renderer.renderMode = ParticleSystemRenderMode.Stretch;
+            renderer.lengthScale = 4f;
+            renderer.velocityScale = .022f;
+            renderer.shadowCastingMode = ShadowCastingMode.Off;
+            renderer.receiveShadows = false;
+            if (!_rainParticleMaterial)
                 _rainParticleMaterial = RealisticAssetCatalog.CreateRainParticleMaterial(_catalog);
-                if (_rainParticleMaterial != null)
-                {
-                    renderer.sharedMaterial = _rainParticleMaterial;
-                }
-            }
+            if (_rainParticleMaterial) renderer.sharedMaterial = _rainParticleMaterial;
         }
 
         private void EnsureRainAudioSources()
@@ -912,7 +1040,7 @@ namespace NeonDistrict.World
                 NeonEmissionMultiplier = 2.8,
                 StreetlightIntensityMultiplier = 2.2,
                 RainParticleRate = 850.0,
-                RoadWetnessSmoothness = 0.88,
+                RoadWetnessSmoothness = 0.78,
                 AmbientRainVolume = 0.65
             };
         }

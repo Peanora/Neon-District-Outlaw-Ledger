@@ -33,6 +33,8 @@ namespace NeonDistrict.Gameplay.Vehicles
 
         private static readonly float[] ShowroomYaws = { 12f, -12f, 0f, 180f };
 
+        private const string StarterId = "veh_sedan_01";
+        private static readonly Vector3 StarterPoint = new Vector3(4.5f, 0.06f, -10.9f);
         private static readonly Vector3 DefaultStreetDeployPoint = new Vector3(4.0f, 0.06f, -26.0f);
         private static readonly Vector3 ImpoundLotOrigin = new Vector3(-22.0f, NeonDistrictWorldBuilder.SidewalkHeight + 0.06f, -16.0f);
 
@@ -46,6 +48,7 @@ namespace NeonDistrict.Gameplay.Vehicles
             UrbanAudioController audioController = null,
             bool hideStaticShowroomPlaceholders = true)
         {
+            bool newRegistry = !ReferenceEquals(_registry, registry);
             _registry = registry ?? throw new ArgumentNullException(nameof(registry));
             _configCatalog = configCatalog ?? throw new ArgumentNullException(nameof(configCatalog));
             _assetCatalog = assetCatalog ?? RealisticAssetCatalog.LoadOrCreateRuntime();
@@ -63,6 +66,8 @@ namespace NeonDistrict.Gameplay.Vehicles
                 HideOverlappingStaticShowroomVehicles();
             }
 
+            if (newRegistry && registry.OwnedCount == 0)
+                registry.RegisterOwnedVehicle(StarterId, VehicleState.StreetInUse);
             SyncWithRegistry();
         }
 
@@ -163,6 +168,8 @@ namespace NeonDistrict.Gameplay.Vehicles
                 if (!_activeVehicles.TryGetValue(rec.VehicleId, out var ctrl) || ctrl == null)
                 {
                     GetSlotForState(rec.State, ref showroomIndex, ref impoundIndex, out Vector3 spawnPos, out float spawnYaw);
+                    if (rec.VehicleId == StarterId && rec.State == VehicleState.StreetInUse)
+                        spawnPos = StarterPoint;
                     ctrl = CreateVehicleInstance(cfg, rec, spawnPos, spawnYaw);
                     if (ctrl != null)
                     {
@@ -202,6 +209,8 @@ namespace NeonDistrict.Gameplay.Vehicles
                 else if (registryRebound)
                 {
                     GetSlotForState(rec.State, ref showroomIndex, ref impoundIndex, out Vector3 reboundPos, out float reboundYaw);
+                    if (rec.VehicleId == StarterId && rec.State == VehicleState.StreetInUse)
+                        reboundPos = StarterPoint;
                     ctrl.SetPlayerControlled(false);
                     ctrl.TeleportAndReset(reboundPos, reboundYaw);
                 }

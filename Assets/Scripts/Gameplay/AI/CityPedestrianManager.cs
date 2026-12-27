@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using NeonDistrict.Gameplay.Player;
 using NeonDistrict.World;
 using UnityEngine;
 using UnityEngine.Animations;
@@ -137,23 +138,19 @@ namespace NeonDistrict.Gameplay.AI
 
         private void SetupWalkPlayable(GameObject model, PedestrianAgent agent)
         {
-            var walkClip = _catalog.walkClip ?? _catalog.idleClip;
-            var idleClip = _catalog.idleClip ?? walkClip;
-            if (walkClip == null) return;
-
-            var animator = model.GetComponentInChildren<Animator>() ?? model.AddComponent<Animator>();
-            animator.applyRootMotion = false;
-            if (animator.avatar == null && _catalog.locomotionAvatar != null)
-            {
-                animator.avatar = _catalog.locomotionAvatar;
-            }
+            var animator = HumanoidRuntimeAnimationDriver.ConfigureModel(model, _catalog);
+            var walkClip = HumanoidRuntimeAnimationDriver.Usable(_catalog.walkClip) ? _catalog.walkClip : _catalog.idleClip;
+            if (!HumanoidRuntimeAnimationDriver.Usable(walkClip)) return;
+            var idleClip = HumanoidRuntimeAnimationDriver.Usable(_catalog.idleClip) ? _catalog.idleClip : walkClip;
 
             var graph = PlayableGraph.Create($"PedestrianGraph_{agent.Root.name}");
-            graph.SetTimeUpdateMode(DirectorUpdateMode.GameTime);
+            graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
             var mixer = AnimationMixerPlayable.Create(graph, 2);
 
             var idlePlayable = AnimationClipPlayable.Create(graph, idleClip);
             var walkPlayable = AnimationClipPlayable.Create(graph, walkClip);
+            idlePlayable.SetApplyFootIK(true);
+            walkPlayable.SetApplyFootIK(true);
             graph.Connect(idlePlayable, 0, mixer, 0);
             graph.Connect(walkPlayable, 0, mixer, 1);
             mixer.SetInputWeight(0, 0f);
@@ -162,6 +159,7 @@ namespace NeonDistrict.Gameplay.AI
             var output = AnimationPlayableOutput.Create(graph, "PedAnimator", animator);
             output.SetSourcePlayable(mixer);
             graph.Play();
+            graph.Evaluate(0f);
 
             agent.Graph = graph;
             agent.Mixer = mixer;
@@ -226,6 +224,7 @@ namespace NeonDistrict.Gameplay.AI
                 float walkWeight = agent.CurrentSpeed > 0.2f ? 1f : 0f;
                 agent.Mixer.SetInputWeight(0, 1f - walkWeight);
                 agent.Mixer.SetInputWeight(1, walkWeight);
+                HumanoidRuntimeAnimationDriver.Advance(agent.Graph, agent.Mixer, dt);
             }
         }
 
