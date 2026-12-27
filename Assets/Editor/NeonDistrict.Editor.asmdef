@@ -3,7 +3,8 @@
   "rootNamespace": "NeonDistrict.Editor",
   "references": [
     "NeonDistrict.World",
-    "NeonDistrict.Gameplay"
+    "NeonDistrict.Gameplay",
+    "Unity.RenderPipelines.Core.Runtime"
   ],
   "includePlatforms": [
     "Editor"

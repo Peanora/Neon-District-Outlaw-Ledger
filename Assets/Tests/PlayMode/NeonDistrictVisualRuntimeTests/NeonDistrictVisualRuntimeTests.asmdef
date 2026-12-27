@@ -1,0 +1,14 @@
+{
+  "name": "NeonDistrictVisualRuntimeTests",
+  "references": [
+    "NeonDistrict.Core",
+    "NeonDistrict.World",
+    "NeonDistrict.Gameplay",
+    "NeonDistrict.UI",
+    "Unity.InputSystem",
+    "Unity.RenderPipelines.Core.Runtime",
+    "Unity.RenderPipelines.Universal.Runtime"
+  ],
+  "autoReferenced": false,
+  "optionalUnityReferences": ["TestAssemblies"]
+}

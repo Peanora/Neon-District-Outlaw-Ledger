@@ -232,6 +232,15 @@ namespace NeonDistrict.Gameplay.Core
     public class NeonDistrictBootstrap : MonoBehaviour
     {
         public const string TargetSceneName = "NeonDistrict";
+        [SerializeField] private GameObject bakedWorld;
+        public GameObject BakedWorld => bakedWorld;
+
+#if UNITY_EDITOR
+        public void BindBakedWorld(GameObject world)
+        {
+            bakedWorld = world;
+        }
+#endif
 
         public static NeonDistrictBootstrap Instance { get; private set; }
         private static bool _sceneHookRegistered;
@@ -321,6 +330,11 @@ namespace NeonDistrict.Gameplay.Core
                 && Camera.main != null;
             if (coreReady) return;
 
+            bool production = gameObject.scene.path == RealisticAssetPaths.SceneAssetPath;
+            if (production && bakedWorld && (bakedWorld.scene != gameObject.scene ||
+                bakedWorld.transform.parent || bakedWorld.name != NeonDistrictWorldBuilder.WorldRootName))
+                throw new InvalidOperationException("NeonDistrict requires a baked world root. Run BakeCatalogAndScene.");
+
             IsInitialized = true;
             Instance = this;
 
@@ -330,15 +344,21 @@ namespace NeonDistrict.Gameplay.Core
             }
 
             // Build world if not already baked into the scene
-            var existingWorld = GameObject.Find(NeonDistrictWorldBuilder.WorldRootName);
+            var existingWorld = production ? (bakedWorld ? bakedWorld : WorldResult?.WorldRoot)
+                : GameObject.Find(NeonDistrictWorldBuilder.WorldRootName);
             if (existingWorld == null)
             {
                 WorldResult = NeonDistrictWorldBuilder.BuildWorld(Catalog, destroyExisting: false);
             }
             else if (WorldResult == null || WorldResult.WorldRoot != existingWorld)
             {
-                NeonDistrictWorldBuilder.ConfigureEnvironmentLighting(Catalog);
                 WorldResult = CollectExistingWorldResult(existingWorld, Catalog);
+                var weather = existingWorld.GetComponent<DynamicWeatherLightingController>();
+                if (!weather) weather = existingWorld.AddComponent<DynamicWeatherLightingController>();
+                if (!weather.ActiveSkyboxMaterial)
+                    weather.Initialize(Catalog, WorldResult.RainAnchor, WeatherMode.ClearDusk);
+                WorldResult.WeatherController = weather;
+                WorldResult.RainAnchor = weather.RainAnchor;
             }
 
             if (AudioController == null)
@@ -354,6 +374,8 @@ namespace NeonDistrict.Gameplay.Core
             }
 
             Camera mainCam = EnsureMainCamera();
+            if (production)
+                NeonDistrictVisualSetup.PrepareCamera(mainCam);
 
             if (PlayerRig == null)
             {
@@ -431,6 +453,7 @@ namespace NeonDistrict.Gameplay.Core
             cam.farClipPlane = 450f;
             cam.clearFlags = CameraClearFlags.Skybox;
             cam.allowHDR = true;
+            cam.allowMSAA = true;
 
             var urpCam = cam.GetComponent<UniversalAdditionalCameraData>() ?? cam.gameObject.AddComponent<UniversalAdditionalCameraData>();
             if (urpCam != null)
@@ -445,6 +468,7 @@ namespace NeonDistrict.Gameplay.Core
             var result = new WorldBuildResult
             {
                 WorldRoot = worldRoot,
+                RainAnchor = worldRoot.transform.Find("Weather_RainAnchor"),
                 Catalog = catalog,
                 PlayerSpawnPoint = new Vector3(0f, 0.05f, -14f),
                 SafehouseInteriorPoint = new Vector3(34f, NeonDistrictWorldBuilder.SidewalkHeight + 0.08f, -30f),
@@ -470,17 +494,19 @@ namespace NeonDistrict.Gameplay.Core
                     }
                 }
                 if (t.name.StartsWith("Vehicle_", StringComparison.Ordinal)) result.SpawnedVehiclesCount++;
-                else if (t.name.StartsWith("Commercial_", StringComparison.Ordinal) ||
-                         t.name.StartsWith("Residential_", StringComparison.Ordinal) ||
-                         t.name.StartsWith("Industrial_", StringComparison.Ordinal) ||
-                         t.name.StartsWith("Safehouse_GarageBuilding", StringComparison.Ordinal) ||
-                         t.name.StartsWith("Perimeter_North", StringComparison.Ordinal) ||
-                         t.name.StartsWith("Perimeter_South", StringComparison.Ordinal) ||
-                         t.name.StartsWith("Perimeter_East", StringComparison.Ordinal) ||
-                         t.name.StartsWith("Perimeter_West", StringComparison.Ordinal))
+                else if (t.name.Contains("_Building_") || t.name == "Safehouse_GarageBuilding")
                 {
                     result.SpawnedBuildingsCount++;
                 }
+                if (t.TryGetComponent<Light>(out var light) && light.type == LightType.Point &&
+                    !t.name.StartsWith("Safehouse_InteriorLight", StringComparison.Ordinal))
+                    result.StreetLights.Add(light);
+                if (!t.TryGetComponent<Renderer>(out var renderer)) continue;
+                var material = renderer.sharedMaterial;
+                if (!material) continue;
+                if (t.name == "AsphaltRoadbed_200x200") result.AsphaltMaterial = material;
+                if (material.name.Contains("Neon") && !result.NeonEmissiveMaterials.Contains(material))
+                    result.NeonEmissiveMaterials.Add(material);
             }
 
             return result;

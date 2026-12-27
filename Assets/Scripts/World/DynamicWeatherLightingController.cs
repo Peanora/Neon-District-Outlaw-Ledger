@@ -3,9 +3,36 @@ using System.Collections.Generic;
 using NeonDistrict.Core.Models;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
 
 namespace NeonDistrict.World
 {
+#if UNITY_EDITOR
+    // Resolve built-in shader references with the importing editor's own shader table.
+    internal sealed class WeatherSkyboxImporter : UnityEditor.AssetPostprocessor
+    {
+        internal const string DuskPath = "Assets/Settings/NeonDistrictDuskSkybox.mat";
+        internal const string RainPath = "Assets/Settings/NeonDistrictRainSkybox.mat";
+
+        private static void OnPostprocessAllAssets(string[] imported, string[] deleted,
+            string[] moved, string[] movedFrom, bool didDomainReload)
+        {
+            foreach (var path in new[] { DuskPath, RainPath })
+            {
+                if (!didDomainReload && Array.IndexOf(imported, path) < 0) continue;
+                var sky = UnityEditor.AssetDatabase.LoadAssetAtPath<Material>(path);
+                if (!sky || UnityEditor.EditorUtility.IsDirty(sky) ||
+                    (sky.shader && sky.shader.name == "Skybox/Panoramic")) continue;
+                var panoramic = Shader.Find("Skybox/Panoramic");
+                if (!panoramic) throw new InvalidOperationException("Skybox/Panoramic is unavailable.");
+                sky.shader = panoramic;
+                UnityEditor.EditorUtility.SetDirty(sky);
+                UnityEditor.AssetDatabase.SaveAssetIfDirty(sky);
+            }
+        }
+    }
+#endif
+
     [Serializable]
     public struct WeatherLightingState
     {
@@ -65,7 +92,15 @@ namespace NeonDistrict.World
         private AudioClip _proceduralNightBedClip;
         private Light _directionalLight;
         private Material _skyboxMaterial;
-        private Texture _activeSkyboxTexture;
+        [SerializeField] private Material duskSkybox;
+        [SerializeField] private Material rainSkybox;
+        private Material _duskCopy, _rainCopy;
+        private Volume _volume;
+        private Bloom _bloom;
+        private ColorAdjustments _colors;
+        private WhiteBalance _balance;
+        private ReflectionProbe[] _probes;
+        private int _nextProbe;
 
         private bool _initialized;
         private float _blendStart;
@@ -110,21 +145,18 @@ namespace NeonDistrict.World
             {
                 Instance = null;
             }
-            if (_proceduralRainClip != null)
-            {
-                Destroy(_proceduralRainClip);
-                _proceduralRainClip = null;
-            }
-            if (_proceduralNightBedClip != null)
-            {
-                Destroy(_proceduralNightBedClip);
-                _proceduralNightBedClip = null;
-            }
-            if (_rainParticleMaterial != null)
-            {
-                Destroy(_rainParticleMaterial);
-                _rainParticleMaterial = null;
-            }
+            Release(_proceduralRainClip);
+            Release(_proceduralNightBedClip);
+            Release(_rainParticleMaterial);
+            Release(_duskCopy);
+            Release(_rainCopy);
+        }
+
+        private static void Release(UnityEngine.Object owned)
+        {
+            if (!owned) return;
+            if (Application.isPlaying) Destroy(owned);
+            else DestroyImmediate(owned);
         }
 
         public void Initialize(
@@ -142,7 +174,10 @@ namespace NeonDistrict.World
             if (_nightPreset == null) _nightPreset = CreateDefaultNightPreset();
 
             EnsureDirectionalLight();
-            EnsureSkyboxMaterial();
+#if UNITY_EDITOR
+            if (!duskSkybox) duskSkybox = UnityEditor.AssetDatabase.LoadAssetAtPath<Material>(WeatherSkyboxImporter.DuskPath);
+            if (!rainSkybox) rainSkybox = UnityEditor.AssetDatabase.LoadAssetAtPath<Material>(WeatherSkyboxImporter.RainPath);
+#endif
             EnsureRainParticleSystem();
             EnsureRainAudioSources();
 
@@ -155,6 +190,58 @@ namespace NeonDistrict.World
             _initialized = true;
             SetWeather(initialMode, transitionDurationSeconds: 0f, immediate: true);
         }
+
+        public void BindVisualEnvironment(Volume volume, ReflectionProbe[] probes, Material duskSkybox, Material rainSkybox)
+        {
+            if (!volume) throw new ArgumentNullException(nameof(volume));
+            if (probes == null) throw new ArgumentNullException(nameof(probes));
+            if (!duskSkybox) throw new ArgumentNullException(nameof(duskSkybox));
+            if (!rainSkybox) throw new ArgumentNullException(nameof(rainSkybox));
+            BindEnvironmentCore(volume, probes, duskSkybox, rainSkybox);
+        }
+
+        private void BindEnvironmentCore(Volume volume, ReflectionProbe[] probes, Material duskSkybox, Material rainSkybox)
+        {
+            if (probes.Length != 3 || !HasRegion(probes, NeonDistrictVisualSetup.MainIntersection) ||
+                !HasRegion(probes, NeonDistrictVisualSetup.CommercialPlaza) ||
+                !HasRegion(probes, NeonDistrictVisualSetup.IndustrialDock))
+                throw new ArgumentException("Three distinct district probes are required.", nameof(probes));
+
+            var profile = volume.profile;
+            if (!profile.TryGet(out Bloom bloom) || !profile.TryGet(out ColorAdjustments colors))
+                throw new InvalidOperationException("District volume profile is incomplete.");
+
+            bool changed = _volume != volume || _bloom != bloom || this.duskSkybox != duskSkybox ||
+                this.rainSkybox != rainSkybox || _probes == null || !Array.TrueForAll(probes, p => Array.IndexOf(_probes, p) >= 0);
+            _volume = volume;
+            _bloom = bloom;
+            _colors = colors;
+            profile.TryGet(out _balance);
+            foreach (var probe in probes)
+            {
+                probe.mode = ReflectionProbeMode.Realtime;
+                probe.refreshMode = ReflectionProbeRefreshMode.ViaScripting;
+                probe.timeSlicingMode = ReflectionProbeTimeSlicingMode.AllFacesAtOnce;
+            }
+            if (changed)
+            {
+                _probes = (ReflectionProbe[])probes.Clone();
+                _nextProbe = 0;
+                if (this.duskSkybox != duskSkybox || this.rainSkybox != rainSkybox)
+                {
+                    Release(_duskCopy);
+                    Release(_rainCopy);
+                    _duskCopy = _rainCopy = null;
+                    this.duskSkybox = duskSkybox;
+                    this.rainSkybox = rainSkybox;
+                }
+            }
+            if (_initialized) ApplyBlend(RainNightBlend, allowGiUpdate: false);
+            else ApplyGrading(RainNightBlend);
+        }
+
+        private static bool HasRegion(ReflectionProbe[] probes, string key) =>
+            Array.Exists(probes, p => p && p.name == "ReflectionProbe_" + key);
 
         public void ApplyWeatherPresets(WeatherPresetConfig duskPreset, WeatherPresetConfig nightPreset)
         {
@@ -377,7 +464,25 @@ namespace NeonDistrict.World
         private void LateUpdate()
         {
             FollowCameraForRain();
+            if (!_initialized) return;
+            // Visual setup creates the probes during the first main camera render.
+            if (!_volume && transform.Find("ReflectionProbe_" + NeonDistrictVisualSetup.MainIntersection))
+            {
+                var volume = Array.Find(GetComponentsInChildren<Volume>(), v => v.isGlobal);
+                var main = FindProbe(NeonDistrictVisualSetup.MainIntersection);
+                var plaza = FindProbe(NeonDistrictVisualSetup.CommercialPlaza);
+                var dock = FindProbe(NeonDistrictVisualSetup.IndustrialDock);
+                if (volume && main && plaza && dock)
+                    BindEnvironmentCore(volume, new[] { main, plaza, dock }, duskSkybox, rainSkybox);
+            }
+            if (IsTransitioning || _probes == null || _nextProbe >= _probes.Length) return;
+            var probe = _probes[_nextProbe++];
+            if (probe && probe.isActiveAndEnabled && SystemInfo.graphicsDeviceType != GraphicsDeviceType.Null)
+                probe.RenderProbe();
         }
+
+        private ReflectionProbe FindProbe(string key) =>
+            transform.Find("ReflectionProbe_" + key)?.GetComponent<ReflectionProbe>();
 
         private void FollowCameraForRain()
         {
@@ -407,9 +512,11 @@ namespace NeonDistrict.World
             float midpointDip = 1f - 0.30f * Mathf.Sin(t * Mathf.PI);
             float skyboxExposure = baseExposure * midpointDip;
 
-            ApplySkybox(t, skyboxExposure, allowGiUpdate);
             ApplyDirectionalLight(t, sunIntensity);
             ApplyAmbientAndFog(t, ambientIntensity, fogDensity);
+            ApplyGrading(t);
+            ApplySkybox(t, skyboxExposure, allowGiUpdate);
+            if (allowGiUpdate) _nextProbe = 0;
             ApplyNeonMaterials(neonMult);
             ApplyStreetlights(streetMult);
             ApplyRoadWetness(t, roadSmooth);
@@ -435,29 +542,28 @@ namespace NeonDistrict.World
             };
         }
 
+        private void ApplyGrading(float t)
+        {
+            if (_bloom) _bloom.intensity.Override(Mathf.Lerp(0.22f, 0.38f, t));
+            if (_colors) _colors.colorFilter.Override(Color.Lerp(new Color(1f, 0.97f, 0.93f), new Color(0.86f, 0.93f, 1f), t));
+            if (_balance) _balance.temperature.Override(Mathf.Lerp(6f, -9f, t));
+        }
+
         private void ApplySkybox(float t, float exposure, bool allowGiUpdate)
         {
-            if (_skyboxMaterial == null)
+            if (t >= 0.5f)
             {
-                EnsureSkyboxMaterial();
+                if (!_rainCopy) _rainCopy = CreateSky(rainSkybox, _catalog ? _catalog.nightHdriTexture : null);
+                _skyboxMaterial = _rainCopy;
             }
-            if (_skyboxMaterial == null) return;
-
-            Texture desiredTex = t >= 0.5f
-                ? (_catalog != null && _catalog.nightHdriTexture != null ? _catalog.nightHdriTexture : (_catalog != null ? _catalog.duskHdriTexture : null))
-                : (_catalog != null ? _catalog.duskHdriTexture : null);
-
-            bool textureChanged = desiredTex != null && !ReferenceEquals(_activeSkyboxTexture, desiredTex);
-            if (textureChanged)
+            else
             {
-                _skyboxMaterial.SetTexture("_MainTex", desiredTex);
-                _activeSkyboxTexture = desiredTex;
+                if (!_duskCopy) _duskCopy = CreateSky(duskSkybox, _catalog ? _catalog.duskHdriTexture : null);
+                _skyboxMaterial = _duskCopy;
             }
+            if (!_skyboxMaterial) return;
 
-            if (_skyboxMaterial.HasProperty("_Exposure"))
-            {
-                _skyboxMaterial.SetFloat("_Exposure", exposure);
-            }
+            _skyboxMaterial.SetFloat("_Exposure", exposure);
             if (_skyboxMaterial.HasProperty("_Rotation"))
             {
                 _skyboxMaterial.SetFloat("_Rotation", Mathf.Lerp(115f, 152f, t));
@@ -468,12 +574,13 @@ namespace NeonDistrict.World
                 _skyboxMaterial.SetColor("_Tint", tint);
             }
 
-            if (!ReferenceEquals(RenderSettings.skybox, _skyboxMaterial))
+            bool materialChanged = RenderSettings.skybox != _skyboxMaterial;
+            if (materialChanged)
             {
                 RenderSettings.skybox = _skyboxMaterial;
             }
 
-            if (textureChanged || allowGiUpdate)
+            if (materialChanged || allowGiUpdate)
             {
                 DynamicGI.UpdateEnvironment();
             }
@@ -499,20 +606,8 @@ namespace NeonDistrict.World
 
         private void ApplyAmbientAndFog(float t, float ambientIntensity, float fogDensity)
         {
-            RenderSettings.ambientMode = AmbientMode.Trilight;
+            RenderSettings.ambientMode = AmbientMode.Skybox;
             RenderSettings.ambientIntensity = ambientIntensity;
-            RenderSettings.ambientSkyColor = Color.Lerp(
-                new Color(0.36f, 0.31f, 0.42f),
-                new Color(0.14f, 0.21f, 0.36f),
-                t);
-            RenderSettings.ambientEquatorColor = Color.Lerp(
-                new Color(0.28f, 0.21f, 0.20f),
-                new Color(0.11f, 0.16f, 0.25f),
-                t);
-            RenderSettings.ambientGroundColor = Color.Lerp(
-                new Color(0.10f, 0.09f, 0.11f),
-                new Color(0.05f, 0.07f, 0.11f),
-                t);
 
             RenderSettings.fog = true;
             RenderSettings.fogMode = FogMode.ExponentialSquared;
@@ -631,7 +726,8 @@ namespace NeonDistrict.World
             var lights = FindObjectsByType<Light>(FindObjectsSortMode.None);
             for (int i = 0; i < lights.Length; i++)
             {
-                if (lights[i] != null && lights[i].type == LightType.Directional)
+                if (lights[i] != null && lights[i].type == LightType.Directional &&
+                    (Application.isPlaying || lights[i].gameObject.scene == gameObject.scene))
                 {
                     _directionalLight = lights[i];
                     return;
@@ -645,22 +741,26 @@ namespace NeonDistrict.World
             _directionalLight.shadows = LightShadows.Soft;
         }
 
-        private void EnsureSkyboxMaterial()
+        private Material CreateSky(Material template, Texture texture)
         {
-            if (_skyboxMaterial != null) return;
+            if (template && template.shader && template.shader.name == "Skybox/Panoramic" &&
+                template.GetTexture("_MainTex") is Texture2D)
+                return new Material(template);
 
-            Texture initialHdri = _catalog != null ? _catalog.duskHdriTexture : null;
-            _skyboxMaterial = RealisticAssetCatalog.CreateSkyboxMaterial(
-                initialHdri,
-                exposure: 1.05f,
-                rotation: 115f,
-                catalog: _catalog);
-            _activeSkyboxTexture = initialHdri;
-
-            if (_skyboxMaterial != null)
+            if (_catalog) template = _catalog.skyboxPanoramicTemplateMaterial;
+            if (template && template.shader && template.shader.name == "Skybox/Panoramic")
             {
-                RenderSettings.skybox = _skyboxMaterial;
+                var copy = new Material(template);
+                if (texture) copy.SetTexture("_MainTex", texture);
+                return copy;
             }
+
+            // A stale catalog can reference a blit shader until the next scene bake.
+            var shader = Shader.Find("Skybox/Panoramic");
+            if (!shader) throw new InvalidOperationException("Skybox/Panoramic is unavailable.");
+            var sky = new Material(shader);
+            if (texture) sky.SetTexture("_MainTex", texture);
+            return sky;
         }
 
         private void EnsureRainParticleSystem()

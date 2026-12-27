@@ -3,6 +3,7 @@
   "rootNamespace": "NeonDistrict.World",
   "references": [
     "NeonDistrict.Core",
+    "Unity.RenderPipelines.Core.Runtime",
     "Unity.RenderPipelines.Universal.Runtime"
   ],
   "includePlatforms": [],

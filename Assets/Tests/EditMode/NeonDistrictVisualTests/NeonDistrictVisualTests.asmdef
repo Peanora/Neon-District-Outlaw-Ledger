@@ -1,0 +1,13 @@
+{
+  "name": "NeonDistrictVisualTests",
+  "rootNamespace": "NeonDistrict.World.Tests",
+  "references": [
+    "NeonDistrict.World",
+    "NeonDistrict.Core",
+    "Unity.RenderPipelines.Core.Runtime",
+    "Unity.RenderPipelines.Universal.Runtime"
+  ],
+  "includePlatforms": ["Editor"],
+  "autoReferenced": false,
+  "optionalUnityReferences": ["TestAssemblies"]
+}
