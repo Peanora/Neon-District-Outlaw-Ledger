@@ -1,0 +1,1043 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using NeonDistrict.Core;
+using NeonDistrict.Core.Combat;
+using NeonDistrict.Core.Config;
+using NeonDistrict.Core.Contracts;
+using NeonDistrict.Core.Models;
+using NeonDistrict.Core.Persistence;
+using NeonDistrict.Gameplay.AI;
+using NeonDistrict.Gameplay.Combat;
+using NeonDistrict.Gameplay.Contracts;
+using NeonDistrict.Gameplay.Core;
+using NeonDistrict.Gameplay.Vehicles;
+using NeonDistrict.Gameplay.Wanted;
+using NeonDistrict.Gameplay.World;
+using NeonDistrict.UI.Screens;
+using NeonDistrict.World;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace NeonDistrict.UI.Core
+{
+    public sealed class GameRuntimeCoordinator : MonoBehaviour
+    {
+        private static bool _sceneHookRegistered;
+
+        private readonly HudSnapshot _hudSnapshot = new HudSnapshot();
+        private readonly List<InteractableTerminalTrigger> _worldTerminals = new List<InteractableTerminalTrigger>();
+        private readonly Dictionary<int, (string RunId, float RemainingSeconds)> _savedContractTimerBySlot =
+            new Dictionary<int, (string RunId, float RemainingSeconds)>();
+        private readonly Dictionary<string, float> _savedContractTimerByRunId =
+            new Dictionary<string, float>(StringComparer.Ordinal);
+        private GameObject _systemsRoot;
+        private string _saveDirectory;
+        private bool _initialized;
+        private bool _isSettlingPlayerDefeat;
+
+        public static GameRuntimeCoordinator Instance { get; private set; }
+
+        public bool IsInitialized => _initialized;
+        public int PlayerDefeatRecoveryCount { get; private set; }
+        public string SaveDirectory => _saveDirectory;
+        public NeonDistrictBootstrap Bootstrap { get; private set; }
+        public ExternalConfigCatalog ConfigCatalog { get; private set; }
+        public GameDomainSession Session { get; private set; }
+
+        public VehicleWorldSpawner VehicleSpawner { get; private set; }
+        public PlayerVehicleMountController VehicleMount { get; private set; }
+        public CityTrafficManager TrafficManager { get; private set; }
+        public CityPedestrianManager PedestrianManager { get; private set; }
+        public WeaponCombatController WeaponCombat { get; private set; }
+        public WantedPursuitDirector WantedDirector { get; private set; }
+        public ContractWorldOrchestrator ContractOrchestrator { get; private set; }
+        public IReadOnlyList<InteractableTerminalTrigger> WorldTerminals => _worldTerminals;
+
+        public UiStateMachineController UiController { get; private set; }
+        public TacticalMapContractPanel TacticalPanel { get; private set; }
+        public GarageImpoundPanel GaragePanel { get; private set; }
+        public ArmoryLoadoutPanel ArmoryPanel { get; private set; }
+        public BankLaunderPanel BankPanel { get; private set; }
+        public F9AuditInspectorPanel F9Panel { get; private set; }
+
+        public event Action<GameDomainSession> OnSessionRebound;
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+        public static void EnsureCoordinatedOnAfterSceneLoad()
+        {
+            if (!_sceneHookRegistered)
+            {
+                SceneManager.sceneLoaded += OnSceneLoaded;
+                _sceneHookRegistered = true;
+            }
+
+            if (IsRunningAutomatedTests())
+            {
+                return;
+            }
+
+            TryAutoCoordinateActiveScene();
+        }
+
+        private static void OnSceneLoaded(Scene scene, LoadSceneMode mode)
+        {
+            if (IsRunningAutomatedTests())
+            {
+                return;
+            }
+
+            TryAutoCoordinateActiveScene();
+        }
+
+        private static bool IsRunningAutomatedTests()
+        {
+#if UNITY_EDITOR
+            if (Application.isBatchMode) return true;
+            var args = Environment.GetCommandLineArgs();
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], "-runTests", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+#endif
+            return false;
+        }
+
+        public static GameRuntimeCoordinator TryAutoCoordinateActiveScene()
+        {
+            var activeScene = SceneManager.GetActiveScene();
+            if (!string.Equals(activeScene.name, NeonDistrictBootstrap.TargetSceneName, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            return BootstrapForScene(saveDirectory: null, initialScreenState: UiScreenState.MainMenu);
+        }
+
+        public static GameRuntimeCoordinator BootstrapForScene(
+            string saveDirectory = null,
+            UiScreenState initialScreenState = UiScreenState.MainMenu,
+            bool equipDefaultWeapons = true)
+        {
+            var existing = FindFirstObjectByType<GameRuntimeCoordinator>();
+            if (existing == null)
+            {
+                var go = new GameObject("NeonDistrict_GameRuntimeCoordinator");
+                existing = go.AddComponent<GameRuntimeCoordinator>();
+            }
+
+            existing.InitializeIfNeeded(saveDirectory, initialScreenState, equipDefaultWeapons);
+            return existing;
+        }
+
+        private void Awake()
+        {
+            if (Instance != null && Instance != this)
+            {
+                Destroy(gameObject);
+                return;
+            }
+            Instance = this;
+        }
+
+        public void InitializeIfNeeded(
+            string saveDirectory = null,
+            UiScreenState initialScreenState = UiScreenState.MainMenu,
+            bool equipDefaultWeapons = true)
+        {
+            if (_initialized)
+            {
+                return;
+            }
+
+            _initialized = true;
+            Instance = this;
+
+            Bootstrap = NeonDistrictBootstrap.Instance ?? NeonDistrictBootstrap.TryBootstrapActiveScene();
+            if (Bootstrap == null)
+            {
+                var bGo = new GameObject("NeonDistrictBootstrap");
+                Bootstrap = bGo.AddComponent<NeonDistrictBootstrap>();
+            }
+            Bootstrap.InitializeIfNeeded();
+
+            _saveDirectory = ResolveSaveDirectory(saveDirectory);
+            Directory.CreateDirectory(_saveDirectory);
+
+            string catalogPath = Path.Combine(Application.streamingAssetsPath, "Config", "game_catalog.json");
+            ConfigCatalog = ExternalConfigCatalog.LoadFromFile(catalogPath);
+            Session = new GameDomainSession(ConfigCatalog, _saveDirectory, equipDefaultWeapons);
+
+            InitializeGameplaySystems();
+            InitializeUiSystems(initialScreenState);
+            WireCrossSystemEvents();
+            RefreshSaveSlotViews();
+            SyncHudSnapshot();
+        }
+
+        public void StartNewGame()
+        {
+            if (ConfigCatalog == null) return;
+
+            ResetTransientWorldActors();
+            Session = new GameDomainSession(ConfigCatalog, _saveDirectory, equipDefaultWeapons: true);
+            RebindAllSystemsToSession();
+            RefreshSaveSlotViews();
+            UiController?.TransitionTo(UiScreenState.GameplayHud, force: true);
+            SyncHudSnapshot();
+        }
+
+        public SaveSlotWriteResult SaveToSlot(int slotIndex, string label = null)
+        {
+            if (Session == null)
+            {
+                return new SaveSlotWriteResult { Ok = false, SlotIndex = slotIndex, ErrorMessage = "Session unavailable." };
+            }
+
+            string slotLabel = string.IsNullOrWhiteSpace(label) ? $"存档槽位 {slotIndex}" : label;
+            var res = Session.SaveToSlot(slotIndex, slotLabel);
+            if (res.Ok)
+            {
+                RecordSavedContractTimer(slotIndex);
+            }
+            RefreshSaveSlotViews();
+            F9Panel?.Refresh();
+
+            if (UiController != null && UiController.PauseMenu != null)
+            {
+                UiController.PauseMenu.SetStatusMessage(
+                    res.Ok ? $"已安全写入存档槽位 {slotIndex}（SHA-256 已校验）" : $"保存槽位 {slotIndex} 失败：{res.ErrorMessage}");
+            }
+            return res;
+        }
+
+        public SaveSlotLoadResult LoadFromSlot(int slotIndex)
+        {
+            if (Session == null)
+            {
+                return new SaveSlotLoadResult { Status = SaveLoadStatus.NotFound, SlotIndex = slotIndex };
+            }
+
+            if (VehicleMount != null && VehicleMount.IsMounted)
+            {
+                VehicleMount.DismountCurrentVehicle();
+            }
+
+            var res = Session.LoadFromSlot(slotIndex);
+            if (res.LoadedSuccessfully)
+            {
+                float? restoredContractRemaining = ResolveSavedContractRemainingSeconds(slotIndex, Session.Contracts.ActiveContract);
+                ResetTransientWorldActors();
+                RebindAllSystemsToSession(restoredContractRemaining);
+                UiController?.TransitionTo(UiScreenState.GameplayHud, force: true);
+                string msg = res.Status == SaveLoadStatus.RolledBackToBackup
+                    ? $"主档损坏已安全回退健康备份（槽位 {slotIndex}）"
+                    : $"已恢复存档槽位 {slotIndex}";
+                UiController?.MainMenu?.SetStatusMessage(msg);
+                UiController?.PauseMenu?.SetStatusMessage(msg);
+            }
+            else
+            {
+                string err = res.Status == SaveLoadStatus.CorruptedNoBackup
+                    ? $"槽位 {slotIndex} 存档被篡改/损坏且无可用备份，已拒绝加载脏数据"
+                    : $"槽位 {slotIndex} 无存档记录";
+                UiController?.MainMenu?.SetStatusMessage(err);
+                UiController?.PauseMenu?.SetStatusMessage(err);
+            }
+
+            RefreshSaveSlotViews();
+            F9Panel?.Refresh();
+            SyncHudSnapshot();
+            return res;
+        }
+
+        public void DeleteSlot(int slotIndex)
+        {
+            if (Session == null) return;
+            Session.SaveStore.DeleteSlot(slotIndex);
+            _savedContractTimerBySlot.Remove(slotIndex);
+            RefreshSaveSlotViews();
+            F9Panel?.Refresh();
+        }
+
+        public void RefreshSaveSlotViews()
+        {
+            if (Session == null || UiController == null) return;
+
+            var summaries = new List<SaveSlotSummary>(3);
+            for (int slot = 1; slot <= 3; slot++)
+            {
+                var report = Session.SaveStore.InspectSlotHealth(slot);
+                bool exists = report.PrimaryExists || report.BackupExists;
+                string ts = "空槽位";
+                string detail = "暂无存档记录";
+
+                if (exists)
+                {
+                    if (!string.IsNullOrEmpty(report.SavedAtUtc) && DateTime.TryParse(report.SavedAtUtc, out var parsed))
+                    {
+                        ts = parsed.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+                    }
+                    else
+                    {
+                        ts = "已保存";
+                    }
+
+                    detail = report.PrimaryHealthy
+                        ? (report.BackupHealthy ? "SHA-256 正常 · 含健康备份" : "SHA-256 正常")
+                        : (report.BackupHealthy ? "主档异常 · 可安全回退健康备份" : "存档损坏且无可用备份");
+                }
+
+                summaries.Add(new SaveSlotSummary
+                {
+                    SlotIndex = slot,
+                    Exists = exists,
+                    IsCorrupted = exists && !report.PrimaryHealthy,
+                    HasHealthyBackup = report.BackupHealthy,
+                    Label = string.IsNullOrEmpty(report.Label) ? $"存档槽位 {slot}" : report.Label,
+                    TimestampText = ts,
+                    SummaryText = detail
+                });
+            }
+
+            UiController.SetSaveSlots(summaries);
+        }
+
+        public void RefreshAllPanels()
+        {
+            TacticalPanel?.Refresh();
+            GaragePanel?.Refresh();
+            ArmoryPanel?.Refresh();
+            BankPanel?.Refresh();
+            F9Panel?.Refresh();
+            SyncHudSnapshot();
+        }
+
+        private void InitializeGameplaySystems()
+        {
+            _systemsRoot = new GameObject("NeonDistrict_CoordinatedSystems");
+            _systemsRoot.transform.SetParent(transform, false);
+
+            Camera followCam = Bootstrap.PlayerRig != null && Bootstrap.PlayerRig.FollowCamera != null
+                ? Bootstrap.PlayerRig.FollowCamera
+                : Camera.main;
+
+            VehicleSpawner = _systemsRoot.AddComponent<VehicleWorldSpawner>();
+            VehicleSpawner.Initialize(Session.Vehicles, ConfigCatalog, Bootstrap.Catalog, Bootstrap.AudioController);
+
+            VehicleMount = _systemsRoot.AddComponent<PlayerVehicleMountController>();
+            VehicleMount.Initialize(
+                Bootstrap.PlayerRig,
+                Session.Vehicles,
+                VehicleSpawner,
+                Bootstrap.FocusState,
+                Bootstrap.AudioController,
+                followCam);
+
+            TrafficManager = _systemsRoot.AddComponent<CityTrafficManager>();
+            TrafficManager.Initialize(
+                Bootstrap.Catalog,
+                Bootstrap.PlayerRig != null ? Bootstrap.PlayerRig.transform : null,
+                vehicleCountOverride: 6);
+
+            PedestrianManager = _systemsRoot.AddComponent<CityPedestrianManager>();
+            PedestrianManager.Initialize(
+                Bootstrap.Catalog,
+                Bootstrap.PlayerRig != null ? Bootstrap.PlayerRig.transform : null,
+                countOverride: 8);
+
+            WeaponCombat = _systemsRoot.AddComponent<WeaponCombatController>();
+            WeaponCombat.Initialize(
+                Session.Combat,
+                Bootstrap.PlayerRig,
+                Bootstrap.Catalog,
+                Bootstrap.FocusState,
+                Bootstrap.AudioController,
+                followCam);
+
+            WantedDirector = _systemsRoot.AddComponent<WantedPursuitDirector>();
+            WantedDirector.Initialize(
+                Session.Combat,
+                WeaponCombat,
+                Bootstrap.PlayerRig,
+                Bootstrap.Catalog,
+                Bootstrap.AudioController);
+
+            ContractOrchestrator = _systemsRoot.AddComponent<ContractWorldOrchestrator>();
+            ContractOrchestrator.Initialize(
+                Session.Contracts,
+                ConfigCatalog,
+                Session.Combat,
+                WantedDirector,
+                Bootstrap.PlayerRig,
+                Bootstrap.Catalog,
+                Bootstrap.FocusState,
+                Bootstrap.AudioController);
+
+            _worldTerminals.Clear();
+            var spawnedTerminals = InteractableTerminalTrigger.SpawnDefaultWorldTerminals(
+                _systemsRoot.transform,
+                Bootstrap.Catalog,
+                Bootstrap.PlayerRig != null ? Bootstrap.PlayerRig.transform : null,
+                Bootstrap.FocusState,
+                Bootstrap.AudioController);
+            _worldTerminals.AddRange(spawnedTerminals);
+        }
+
+        private void InitializeUiSystems(UiScreenState initialScreenState)
+        {
+            UiController = UiStateMachineController.CreateOrAttach(
+                Bootstrap.FocusState,
+                Bootstrap.AudioController,
+                initialScreenState);
+
+            Transform canvasRoot = UiController.RootCanvas.transform;
+
+            TacticalPanel = new GameObject("Panel_TacticalMapContracts", typeof(RectTransform))
+                .AddComponent<TacticalMapContractPanel>();
+            TacticalPanel.Initialize(canvasRoot, Session, UiController);
+            UiController.RegisterPanel(TacticalPanel);
+
+            GaragePanel = new GameObject("Panel_GarageImpound", typeof(RectTransform))
+                .AddComponent<GarageImpoundPanel>();
+            GaragePanel.Initialize(canvasRoot, Session, UiController);
+            UiController.RegisterPanel(GaragePanel);
+
+            ArmoryPanel = new GameObject("Panel_ArmoryLoadout", typeof(RectTransform))
+                .AddComponent<ArmoryLoadoutPanel>();
+            ArmoryPanel.Initialize(canvasRoot, Session, UiController);
+            UiController.RegisterPanel(ArmoryPanel);
+
+            BankPanel = new GameObject("Panel_BankLaunder", typeof(RectTransform))
+                .AddComponent<BankLaunderPanel>();
+            BankPanel.Initialize(canvasRoot, Session, UiController);
+            UiController.RegisterPanel(BankPanel);
+
+            F9Panel = new GameObject("Panel_F9AuditInspector", typeof(RectTransform))
+                .AddComponent<F9AuditInspectorPanel>();
+            F9Panel.Initialize(canvasRoot, Session, UiController);
+
+            UiController.GameplayHud?.BindRuntimeContext(Bootstrap.PlayerRig, Bootstrap.WorldResult, Session.Ledger);
+        }
+
+        private void WireCrossSystemEvents()
+        {
+            InteractableTerminalTrigger.OnAnyTerminalOpened += HandleWorldTerminalOpened;
+
+            if (UiController != null)
+            {
+                if (UiController.MainMenu != null)
+                {
+                    UiController.MainMenu.OnNewGameRequested += StartNewGame;
+                    UiController.MainMenu.OnLoadSlotRequested += HandleLoadSlotRequested;
+                    UiController.MainMenu.OnDeleteSlotRequested += DeleteSlot;
+                }
+                if (UiController.PauseMenu != null)
+                {
+                    UiController.PauseMenu.OnSaveSlotRequested += HandleSaveSlotRequested;
+                    UiController.PauseMenu.OnLoadSlotRequested += HandleLoadSlotRequested;
+                }
+                UiController.OnScreenStateChanged += HandleScreenStateChanged;
+            }
+
+            if (TacticalPanel != null)
+            {
+                TacticalPanel.OnContractAccepted += HandleContractAcceptedFromUi;
+                TacticalPanel.OnContractExecutionStarted += HandleContractExecutionStartedFromUi;
+                TacticalPanel.OnContractAborted += HandleContractAbortedFromUi;
+            }
+
+            if (WeaponCombat != null)
+            {
+                WeaponCombat.OnPlayerDefeated += HandlePlayerDefeated;
+                WeaponCombat.OnPlayerRespawned += HandlePlayerRespawned;
+            }
+
+            if (GaragePanel != null)
+            {
+                GaragePanel.OnVehiclePurchased += _ => SyncVehiclesAndRefresh();
+                GaragePanel.OnVehicleRepaired += _ => SyncVehiclesAndRefresh();
+                GaragePanel.OnVehicleRedeemed += _ => SyncVehiclesAndRefresh();
+                GaragePanel.OnVehicleDeployed += HandleVehicleDeployedFromUi;
+                GaragePanel.OnVehicleParked += _ => SyncVehiclesAndRefresh();
+            }
+
+            if (ArmoryPanel != null)
+            {
+                ArmoryPanel.OnWeaponEquipped += HandleWeaponEquippedFromUi;
+                ArmoryPanel.OnItemPurchased += (_, __) => RefreshAllPanels();
+            }
+
+            if (BankPanel != null)
+            {
+                BankPanel.OnTransferCompleted += _ => RefreshAllPanels();
+                BankPanel.OnLaunderCompleted += _ => RefreshAllPanels();
+            }
+
+            if (ContractOrchestrator != null)
+            {
+                ContractOrchestrator.OnContractWorldStageUpdated += (_, __) => RefreshAllPanels();
+                ContractOrchestrator.OnContractWorldEnded += (_, __) => RefreshAllPanels();
+            }
+        }
+
+        private void HandleSaveSlotRequested(int slotIndex) => SaveToSlot(slotIndex);
+        private void HandleLoadSlotRequested(int slotIndex) => LoadFromSlot(slotIndex);
+
+        private void HandleScreenStateChanged(UiScreenState prev, UiScreenState next)
+        {
+            if (next == UiScreenState.PauseMenu || next == UiScreenState.MainMenu)
+            {
+                RefreshSaveSlotViews();
+            }
+            if (UiController != null && UiController.TryGetPanel(next, out var panel))
+            {
+                panel?.Refresh();
+            }
+        }
+
+        private void HandleWorldTerminalOpened(TerminalOpenRequest req)
+        {
+            if (UiController == null) return;
+            UiScreenState target = MapTerminalToScreen(req.Kind);
+            UiController.TransitionTo(target);
+        }
+
+        private void HandleContractAcceptedFromUi(ContractOperationResult res)
+        {
+            if (res == null || !res.Ok || res.Contract == null || ContractOrchestrator == null) return;
+            if (res.IsIdempotentReplay && ContractOrchestrator.HasActiveWorldContract) return;
+
+            // Reuse the exact idempotency key from TacticalMapContractPanel so no duplicate charge occurs
+            string key = TacticalPanel != null && !string.IsNullOrEmpty(TacticalPanel.LastIdempotencyKey)
+                ? TacticalPanel.LastIdempotencyKey
+                : $"coord_accept_{res.Contract.RunId}";
+
+            ContractOrchestrator.AcceptAndSpawnContract(
+                res.Contract.ContractId,
+                res.Contract.DepositAccount,
+                key,
+                res.Contract.InvolvedVehicleId);
+
+            RefreshAllPanels();
+        }
+
+        private void HandleContractExecutionStartedFromUi(ContractOperationResult res)
+        {
+            RefreshAllPanels();
+        }
+
+        private void HandleContractAbortedFromUi(ContractOperationResult res)
+        {
+            ContractOrchestrator?.CleanupAllWorldContractObjects();
+            VehicleSpawner?.SyncWithRegistry();
+            RefreshAllPanels();
+        }
+
+        private void HandlePlayerDefeated(DamageAppliedResult damageResult, Vector3 sourcePosition, string sourceName)
+        {
+            SettlePlayerDefeatAndRespawn();
+        }
+
+        private void HandlePlayerRespawned()
+        {
+            if (_isSettlingPlayerDefeat) return;
+            VehicleSpawner?.SyncWithRegistry();
+            UiController?.TransitionTo(UiScreenState.GameplayHud, force: true);
+            RefreshAllPanels();
+        }
+
+        public void SettlePlayerDefeatAndRespawn()
+        {
+            if (_isSettlingPlayerDefeat || Session == null) return;
+
+            _isSettlingPlayerDefeat = true;
+            try
+            {
+                Vector3 safehousePos = ResolveSafehouseRespawnPosition();
+                if (WeaponCombat != null)
+                {
+                    WeaponCombat.ExecuteDefeatSettlementAndRespawn(safehousePos);
+                }
+                else
+                {
+                    if (VehicleMount != null && VehicleMount.IsMounted)
+                    {
+                        VehicleMount.DismountCurrentVehicle();
+                    }
+
+                    if (ContractOrchestrator != null && ContractOrchestrator.HasActiveWorldContract)
+                    {
+                        ContractOrchestrator.FailActiveContract("PlayerDefeated", involvedVehiclePenalty: VehicleState.PoliceImpounded);
+                    }
+                    else if (Session.Contracts.HasActiveContract)
+                    {
+                        var active = Session.Contracts.ActiveContract;
+                        Session.Contracts.AbortOrFailContract(
+                            active.ContractId,
+                            "PlayerDefeated",
+                            $"coord_defeat_fail_{active.RunId}",
+                            isAbort: false,
+                            involvedVehiclePenaltyState: VehicleState.PoliceImpounded);
+                    }
+
+                    if (WantedDirector != null)
+                    {
+                        WantedDirector.ForceClearWanted("PlayerDefeatedRespawn");
+                    }
+                    else
+                    {
+                        Session.Combat.ClearWanted("PlayerDefeatedRespawn");
+                    }
+
+                    if (Bootstrap?.PlayerRig != null)
+                    {
+                        var rig = Bootstrap.PlayerRig;
+                        if (rig.Controller != null) rig.Controller.enabled = false;
+                        rig.transform.position = safehousePos;
+                        rig.transform.rotation = Quaternion.Euler(0f, 180f, 0f);
+                        if (rig.CharacterVisualRoot != null) rig.CharacterVisualRoot.gameObject.SetActive(true);
+                        if (rig.Controller != null) rig.Controller.enabled = true;
+                        rig.enabled = true;
+                        rig.SetCameraAngles(180f, 14f);
+                    }
+
+                    Session.Combat.SetHealth(Session.Combat.MaxHealth);
+                }
+
+                VehicleSpawner?.SyncWithRegistry();
+                UiController?.TransitionTo(UiScreenState.GameplayHud, force: true);
+                PlayerDefeatRecoveryCount++;
+                RefreshAllPanels();
+            }
+            finally
+            {
+                _isSettlingPlayerDefeat = false;
+            }
+        }
+
+        private Vector3 ResolveSafehouseRespawnPosition()
+        {
+            Vector3 basePos = new Vector3(34f, NeonDistrictWorldBuilder.SidewalkHeight + 0.08f, -30f);
+            if (Bootstrap?.WorldResult?.DistrictAnchors != null &&
+                Bootstrap.WorldResult.DistrictAnchors.TryGetValue(NeonDistrictWorldBuilder.AnchorSafehouse, out var anchor) &&
+                anchor != null)
+            {
+                basePos = anchor.position;
+            }
+
+            if (Physics.Raycast(basePos + Vector3.up * 3f, Vector3.down, out var hit, 8f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore))
+            {
+                basePos.y = hit.point.y + 0.06f;
+            }
+            return basePos;
+        }
+
+        private void RecordSavedContractTimer(int slotIndex)
+        {
+            if (Session != null && Session.Contracts.HasActiveContract && ContractOrchestrator != null && ContractOrchestrator.RemainingTimeSeconds > 0f)
+            {
+                string runId = Session.Contracts.ActiveContract.RunId ?? string.Empty;
+                float remaining = ContractOrchestrator.RemainingTimeSeconds;
+                _savedContractTimerBySlot[slotIndex] = (runId, remaining);
+                if (!string.IsNullOrEmpty(runId))
+                {
+                    _savedContractTimerByRunId[runId] = remaining;
+                }
+            }
+            else
+            {
+                _savedContractTimerBySlot.Remove(slotIndex);
+            }
+        }
+
+        private float? ResolveSavedContractRemainingSeconds(int slotIndex, ActiveContractState activeContract)
+        {
+            if (activeContract == null) return null;
+
+            if (!string.IsNullOrEmpty(activeContract.RunId) &&
+                _savedContractTimerByRunId.TryGetValue(activeContract.RunId, out float byRunId) &&
+                byRunId > 0f)
+            {
+                return byRunId;
+            }
+
+            if (_savedContractTimerBySlot.TryGetValue(slotIndex, out var bySlot) &&
+                bySlot.RemainingSeconds > 0f &&
+                (string.IsNullOrEmpty(bySlot.RunId) || string.Equals(bySlot.RunId, activeContract.RunId, StringComparison.Ordinal)))
+            {
+                return bySlot.RemainingSeconds;
+            }
+
+            return null;
+        }
+
+        private void HandleVehicleDeployedFromUi(string vehicleId)
+        {
+            if (VehicleSpawner == null) return;
+            VehicleSpawner.SyncWithRegistry();
+            if (VehicleSpawner.TryGetSpawnedVehicle(vehicleId, out var ctrl) && ctrl != null)
+            {
+                ctrl.TeleportAndReset(new Vector3(4.0f, 0.06f, -26.0f), 0f);
+                ctrl.SyncFromRegistry();
+            }
+            RefreshAllPanels();
+        }
+
+        private void HandleWeaponEquippedFromUi(string weaponId)
+        {
+            WeaponCombat?.SwitchWeaponById(weaponId);
+            RefreshAllPanels();
+        }
+
+        private void SyncVehiclesAndRefresh()
+        {
+            VehicleSpawner?.SyncWithRegistry();
+            RefreshAllPanels();
+        }
+
+        private void ResetTransientWorldActors()
+        {
+            if (VehicleMount != null && VehicleMount.IsMounted)
+            {
+                VehicleMount.DismountCurrentVehicle();
+            }
+            WantedDirector?.ClearAllPursuitUnits();
+            ContractOrchestrator?.CleanupAllWorldContractObjects();
+        }
+
+        private void RebindAllSystemsToSession(float? restoredContractRemainingSeconds = null)
+        {
+            Camera followCam = Bootstrap.PlayerRig != null && Bootstrap.PlayerRig.FollowCamera != null
+                ? Bootstrap.PlayerRig.FollowCamera
+                : Camera.main;
+
+            VehicleSpawner?.Initialize(Session.Vehicles, ConfigCatalog, Bootstrap.Catalog, Bootstrap.AudioController);
+            VehicleMount?.Initialize(
+                Bootstrap.PlayerRig,
+                Session.Vehicles,
+                VehicleSpawner,
+                Bootstrap.FocusState,
+                Bootstrap.AudioController,
+                followCam);
+            WeaponCombat?.Initialize(
+                Session.Combat,
+                Bootstrap.PlayerRig,
+                Bootstrap.Catalog,
+                Bootstrap.FocusState,
+                Bootstrap.AudioController,
+                followCam);
+            WantedDirector?.Initialize(
+                Session.Combat,
+                WeaponCombat,
+                Bootstrap.PlayerRig,
+                Bootstrap.Catalog,
+                Bootstrap.AudioController);
+            ContractOrchestrator?.Initialize(
+                Session.Contracts,
+                ConfigCatalog,
+                Session.Combat,
+                WantedDirector,
+                Bootstrap.PlayerRig,
+                Bootstrap.Catalog,
+                Bootstrap.FocusState,
+                Bootstrap.AudioController);
+
+            if (ContractOrchestrator != null && ContractOrchestrator.HasActiveWorldContract)
+            {
+                if (restoredContractRemainingSeconds.HasValue && restoredContractRemainingSeconds.Value > 0f)
+                {
+                    ContractOrchestrator.RestoreWorldStateFromActiveContract(restoredContractRemainingSeconds.Value);
+                }
+                else if (ContractOrchestrator.CurrentObjective == null || ContractOrchestrator.RemainingTimeSeconds <= 0f)
+                {
+                    ContractOrchestrator.RestoreWorldStateFromActiveContract(null);
+                }
+            }
+
+            TacticalPanel?.BindSession(Session);
+            GaragePanel?.BindSession(Session);
+            ArmoryPanel?.BindSession(Session);
+            BankPanel?.BindSession(Session);
+            F9Panel?.BindSession(Session);
+            UiController?.GameplayHud?.BindRuntimeContext(Bootstrap.PlayerRig, Bootstrap.WorldResult, Session.Ledger);
+
+            OnSessionRebound?.Invoke(Session);
+        }
+
+        private void Update()
+        {
+            if (!_initialized || Session == null || UiController == null) return;
+            if (UiController.CurrentState == UiScreenState.GameplayHud)
+            {
+                SyncHudSnapshot();
+            }
+        }
+
+        private void SyncHudSnapshot()
+        {
+            if (UiController == null || UiController.GameplayHud == null || Session == null) return;
+
+            var combat = Session.Combat;
+            var ledger = Session.Ledger;
+            var activeWpn = combat.ActiveWeapon;
+
+            _hudSnapshot.Health = combat.Health;
+            _hudSnapshot.MaxHealth = combat.MaxHealth;
+            _hudSnapshot.Armor = combat.Armor;
+            _hudSnapshot.MaxArmor = combat.MaxArmor;
+
+            _hudSnapshot.WeaponName = activeWpn != null ? activeWpn.DisplayName : "未装备武器";
+            _hudSnapshot.MagazineAmmo = activeWpn != null ? activeWpn.MagazineAmmo : 0;
+            _hudSnapshot.MagazineCapacity = activeWpn != null ? activeWpn.MagazineSize : 0;
+            _hudSnapshot.ReserveAmmo = activeWpn != null ? activeWpn.ReserveAmmo : 0;
+            _hudSnapshot.IsReloading = WeaponCombat != null && WeaponCombat.IsReloading;
+
+            _hudSnapshot.WantedStars = combat.WantedLevel;
+            _hudSnapshot.WantedDecayRemainingSeconds = (float)combat.WantedCooldownRemaining;
+            _hudSnapshot.WantedDecayTotalSeconds = Mathf.Max(1f, ConfigCatalog.Data.Limits.WantedDecaySecondsPerStar);
+            _hudSnapshot.PoliceLineOfSight = WantedDirector != null && WantedDirector.IsPlayerInPoliceSight;
+
+            _hudSnapshot.Cash = ledger.Cash;
+            _hudSnapshot.Bank = ledger.Bank;
+            _hudSnapshot.Dirty = ledger.Dirty;
+            _hudSnapshot.Escrow = ledger.Escrow;
+
+            var activeContract = Session.Contracts.ActiveContract;
+            _hudSnapshot.HasActiveContract = activeContract != null;
+            if (activeContract != null)
+            {
+                _hudSnapshot.ContractTitle = activeContract.Title;
+                _hudSnapshot.ContractStageLabel = FormatContractStage(activeContract.Stage);
+                _hudSnapshot.ContractObjective = ContractOrchestrator != null && ContractOrchestrator.CurrentObjective != null
+                    ? ContractOrchestrator.CurrentObjective.LabelZh
+                    : (ContractOrchestrator != null ? ContractOrchestrator.LastStatusMessage : string.Empty);
+                _hudSnapshot.ContractRemainingSeconds = ContractOrchestrator != null ? ContractOrchestrator.RemainingTimeSeconds : 0f;
+            }
+            else
+            {
+                _hudSnapshot.ContractTitle = string.Empty;
+                _hudSnapshot.ContractStageLabel = string.Empty;
+                _hudSnapshot.ContractObjective = string.Empty;
+                _hudSnapshot.ContractRemainingSeconds = 0f;
+            }
+
+            bool isDriving = VehicleMount != null && VehicleMount.IsMounted;
+            _hudSnapshot.IsDriving = isDriving;
+            if (isDriving)
+            {
+                var dash = VehicleMount.CurrentDashboard;
+                _hudSnapshot.VehicleName = dash.DisplayName;
+                _hudSnapshot.SpeedKmh = dash.SpeedKmh;
+                _hudSnapshot.NitroNormalized = dash.NitroNormalized;
+                _hudSnapshot.VehicleDurabilityNormalized = dash.DurabilityNormalized;
+                _hudSnapshot.VehicleStatusLabel = GarageImpoundPanel.FormatState(dash.State);
+            }
+
+            if (Bootstrap != null && Bootstrap.PlayerRig != null)
+            {
+                _hudSnapshot.PlayerWorldPosition = Bootstrap.PlayerRig.transform.position;
+                _hudSnapshot.PlayerYawDegrees = Bootstrap.PlayerRig.transform.eulerAngles.y;
+            }
+
+            _hudSnapshot.WaypointWorldPosition = ContractOrchestrator != null && ContractOrchestrator.CurrentObjective != null
+                ? ContractOrchestrator.CurrentObjective.WorldPosition
+                : (Vector3?)null;
+
+            BuildRadarBlips(_hudSnapshot.Blips);
+            ResolveContextPrompt(isDriving, out _hudSnapshot.ContextPromptKey, out _hudSnapshot.ContextPromptAction);
+
+            UiController.GameplayHud.ApplySnapshot(_hudSnapshot);
+        }
+
+        private void BuildRadarBlips(List<RadarBlipData> blips)
+        {
+            blips.Clear();
+
+            if (Bootstrap?.WorldResult?.DistrictAnchors != null)
+            {
+                foreach (var kv in Bootstrap.WorldResult.DistrictAnchors)
+                {
+                    if (kv.Value == null) continue;
+                    var kind = kv.Key == NeonDistrictWorldBuilder.AnchorSafehouse
+                        ? RadarBlipKind.Safehouse
+                        : RadarBlipKind.District;
+                    blips.Add(new RadarBlipData(kind, kv.Key, kv.Value.position));
+                }
+            }
+
+            if (WantedDirector != null)
+            {
+                var cars = WantedDirector.PoliceVehicles;
+                for (int i = 0; i < cars.Count; i++)
+                {
+                    if (cars[i].RootObject != null)
+                    {
+                        blips.Add(new RadarBlipData(RadarBlipKind.Police, cars[i].UnitId, cars[i].RootObject.transform.position));
+                    }
+                }
+            }
+
+            if (ContractOrchestrator != null && ContractOrchestrator.CurrentObjective != null)
+            {
+                blips.Add(new RadarBlipData(
+                    RadarBlipKind.ContractObjective,
+                    ContractOrchestrator.CurrentObjective.LabelZh,
+                    ContractOrchestrator.CurrentObjective.WorldPosition));
+            }
+
+            if (VehicleSpawner != null)
+            {
+                foreach (var v in VehicleSpawner.GetAllSpawnedVehicles())
+                {
+                    if (v != null && v.gameObject.activeInHierarchy)
+                    {
+                        blips.Add(new RadarBlipData(RadarBlipKind.Vehicle, v.DisplayName, v.transform.position));
+                    }
+                }
+            }
+        }
+
+        private void ResolveContextPrompt(bool isDriving, out string key, out string action)
+        {
+            key = string.Empty;
+            action = string.Empty;
+
+            if (isDriving)
+            {
+                key = "E";
+                action = "下车";
+                return;
+            }
+
+            if (ContractOrchestrator != null && ContractOrchestrator.CurrentObjective != null && Bootstrap?.PlayerRig != null)
+            {
+                float dist = Vector3.Distance(Bootstrap.PlayerRig.transform.position, ContractOrchestrator.CurrentObjective.WorldPosition);
+                if (dist <= ContractOrchestrator.CurrentObjective.InteractRadius)
+                {
+                    key = ContractOrchestrator.CurrentStage == ContractStage.Preparation ? "E / F" : "E";
+                    action = ContractOrchestrator.CurrentObjective.LabelZh;
+                    return;
+                }
+            }
+
+            for (int i = 0; i < _worldTerminals.Count; i++)
+            {
+                var t = _worldTerminals[i];
+                if (t != null && t.IsPlayerInRange)
+                {
+                    key = "E";
+                    action = $"打开{t.DisplayNameZh}";
+                    return;
+                }
+            }
+
+            if (VehicleSpawner != null && Bootstrap?.PlayerRig != null)
+            {
+                Vector3 pPos = Bootstrap.PlayerRig.transform.position;
+                foreach (var v in VehicleSpawner.GetAllSpawnedVehicles())
+                {
+                    if (v == null || !v.gameObject.activeInHierarchy) continue;
+                    if (Vector3.Distance(pPos, v.transform.position) <= 4.8f)
+                    {
+                        key = "E";
+                        action = v.CanBeDriven ? $"驾驶 {v.DisplayName}" : $"{v.DisplayName} ({GarageImpoundPanel.FormatState(v.CurrentState)})";
+                        return;
+                    }
+                }
+            }
+        }
+
+        private static UiScreenState MapTerminalToScreen(TerminalKind kind)
+        {
+            switch (kind)
+            {
+                case TerminalKind.ContractBoard: return UiScreenState.TacticalMapAndContracts;
+                case TerminalKind.GarageTerminal: return UiScreenState.GarageAndLoadout;
+                case TerminalKind.ArmoryBench: return UiScreenState.BlackMarketAndFactions;
+                case TerminalKind.LaunderTerminal:
+                case TerminalKind.StreetAtm:
+                default:
+                    return UiScreenState.SafehouseTerminal;
+            }
+        }
+
+        private static string FormatContractStage(ContractStage stage)
+        {
+            switch (stage)
+            {
+                case ContractStage.Preparation: return "准备/踩点";
+                case ContractStage.Execution: return "现场执行";
+                case ContractStage.Escape: return "逃逸撤离";
+                case ContractStage.Settlement: return "结算销赃";
+                default: return "待命";
+            }
+        }
+
+        private static string ResolveSaveDirectory(string explicitDirectory)
+        {
+            if (!string.IsNullOrWhiteSpace(explicitDirectory))
+            {
+                return explicitDirectory;
+            }
+
+            try
+            {
+                string dataParent = Directory.GetParent(Application.dataPath)?.FullName;
+                if (!string.IsNullOrWhiteSpace(dataParent))
+                {
+                    return Path.Combine(dataParent, "Saves");
+                }
+            }
+            catch
+            {
+                // Fallback to persistentDataPath
+            }
+
+            return Path.Combine(Application.persistentDataPath, "NeonDistrictSaves");
+        }
+
+        private void OnDestroy()
+        {
+            InteractableTerminalTrigger.OnAnyTerminalOpened -= HandleWorldTerminalOpened;
+
+            if (UiController != null)
+            {
+                if (UiController.MainMenu != null)
+                {
+                    UiController.MainMenu.OnNewGameRequested -= StartNewGame;
+                    UiController.MainMenu.OnLoadSlotRequested -= HandleLoadSlotRequested;
+                    UiController.MainMenu.OnDeleteSlotRequested -= DeleteSlot;
+                }
+                if (UiController.PauseMenu != null)
+                {
+                    UiController.PauseMenu.OnSaveSlotRequested -= HandleSaveSlotRequested;
+                    UiController.PauseMenu.OnLoadSlotRequested -= HandleLoadSlotRequested;
+                }
+                UiController.OnScreenStateChanged -= HandleScreenStateChanged;
+            }
+
+            if (TacticalPanel != null)
+            {
+                TacticalPanel.OnContractAccepted -= HandleContractAcceptedFromUi;
+                TacticalPanel.OnContractExecutionStarted -= HandleContractExecutionStartedFromUi;
+                TacticalPanel.OnContractAborted -= HandleContractAbortedFromUi;
+            }
+
+            if (WeaponCombat != null)
+            {
+                WeaponCombat.OnPlayerDefeated -= HandlePlayerDefeated;
+                WeaponCombat.OnPlayerRespawned -= HandlePlayerRespawned;
+            }
+
+            if (Instance == this)
+            {
+                Instance = null;
+            }
+        }
+    }
+}

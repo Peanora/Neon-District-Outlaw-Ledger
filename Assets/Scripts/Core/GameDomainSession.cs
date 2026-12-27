@@ -1,0 +1,913 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using System.Text;
+using NeonDistrict.Core.Combat;
+using NeonDistrict.Core.Config;
+using NeonDistrict.Core.Contracts;
+using NeonDistrict.Core.Economy;
+using NeonDistrict.Core.Events;
+using NeonDistrict.Core.Factions;
+using NeonDistrict.Core.Models;
+using NeonDistrict.Core.Persistence;
+using NeonDistrict.Core.Vehicles;
+
+namespace NeonDistrict.Core
+{
+    public sealed class DomainAuditSummary
+    {
+        public bool AllChecksPassed { get; set; }
+        public LedgerConservationReport LedgerReport { get; set; }
+        public ReplayAuditReport ReplayReport { get; set; }
+        public bool VehiclesCompliant { get; set; }
+        public int OwnedVehicleCount { get; set; }
+        public bool FactionsInBounds { get; set; }
+        public bool CombatInBounds { get; set; }
+        public bool EventLogMonotonic { get; set; }
+        public int EventCount { get; set; }
+        public bool HasActiveContract { get; set; }
+        public string ActiveContractId { get; set; }
+        public ContractStage ActiveContractStage { get; set; }
+        public int ActiveSaveSlot { get; set; }
+        public SaveLoadStatus LastLoadStatus { get; set; }
+        public bool SaveHealthOk { get; set; }
+        public string SaveHealthSummary { get; set; }
+        public IReadOnlyList<SaveSlotHealthReport> SlotHealthReports { get; set; }
+
+        public string FormatForF9Display()
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine(AllChecksPassed ? "[F9 核查] 全部合规 (PASS)" : "[F9 核查] 存在异常 (FAIL)");
+            sb.AppendLine(string.Format(
+                "总账守恒: {0} | 差额={1} | 现金={2} 银行={3} 黑钱={4} 托管={5}",
+                LedgerReport != null && LedgerReport.IsValid ? "OK" : "FAIL",
+                LedgerReport != null ? LedgerReport.Discrepancy : 0,
+                ReplayReport != null && ReplayReport.ReplayedAccounts != null ? ReplayReport.ReplayedAccounts.Cash : 0,
+                ReplayReport != null && ReplayReport.ReplayedAccounts != null ? ReplayReport.ReplayedAccounts.Bank : 0,
+                ReplayReport != null && ReplayReport.ReplayedAccounts != null ? ReplayReport.ReplayedAccounts.Dirty : 0,
+                ReplayReport != null && ReplayReport.ReplayedAccounts != null ? ReplayReport.ReplayedAccounts.Escrow : 0));
+            sb.AppendLine(string.Format(
+                "事件重放: {0} | 事件数={1} | 差异数={2}",
+                ReplayReport != null && ReplayReport.IsConsistent ? "一致" : "不一致",
+                ReplayReport != null ? ReplayReport.EventCount : 0,
+                ReplayReport != null && ReplayReport.MismatchDetails != null ? ReplayReport.MismatchDetails.Count : 0));
+            sb.AppendLine(string.Format(
+                "实体合规: 载具={0}({1}辆) | 势力={2} | 战斗数值={3} | 合约={4}",
+                VehiclesCompliant ? "OK" : "FAIL",
+                OwnedVehicleCount,
+                FactionsInBounds ? "OK" : "FAIL",
+                CombatInBounds ? "OK" : "FAIL",
+                HasActiveContract ? (ActiveContractId + ":" + ActiveContractStage) : "空闲"));
+            sb.AppendLine(string.Format(
+                "存档健康: {0} | 槽位={1} | {2}",
+                SaveHealthOk ? "OK" : "WARN",
+                ActiveSaveSlot,
+                SaveHealthSummary ?? string.Empty));
+            return sb.ToString();
+        }
+    }
+
+    public sealed class GameDomainSession
+    {
+        private static readonly FieldInfo VehicleOwnedField =
+            typeof(VehicleRegistry).GetField("_ownedVehicles", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo VehicleSoldField =
+            typeof(VehicleRegistry).GetField("_soldVehicleIds", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo VehicleIdempotentOpsField =
+            typeof(VehicleRegistry).GetField("_idempotentOps", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo ContractHistoryField =
+            typeof(ContractStateMachine).GetField("_history", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo ContractActiveField =
+            typeof(ContractStateMachine).GetField("_activeContract", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo ContractIdempotentOpsField =
+            typeof(ContractStateMachine).GetField("_idempotentOps", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo ContractNextRunNumberField =
+            typeof(ContractStateMachine).GetField("_nextRunNumber", BindingFlags.Instance | BindingFlags.NonPublic);
+
+        private readonly DeterministicReplayEngine _replayEngine = new DeterministicReplayEngine();
+
+        public ExternalConfigCatalog Catalog { get; private set; }
+        public InitialEconomyConfig InitialEconomy { get; private set; }
+        public DomainEventLog EventLog { get; private set; }
+        public AccountLedger Ledger { get; private set; }
+        public FactionReputationService Factions { get; private set; }
+        public VehicleRegistry Vehicles { get; private set; }
+        public ContractStateMachine Contracts { get; private set; }
+        public PlayerCombatModel Combat { get; private set; }
+        public AtomicSaveSlotStore SaveStore { get; private set; }
+
+        public int ActiveSaveSlot { get; private set; }
+        public SaveLoadStatus LastLoadStatus { get; private set; }
+        public string LastLoadMessage { get; private set; }
+
+        public GameDomainSession(
+            ExternalConfigCatalog catalog,
+            string saveDirectory = null,
+            bool equipDefaultWeapons = true)
+            : this(
+                catalog,
+                new AtomicSaveSlotStore(
+                    string.IsNullOrWhiteSpace(saveDirectory)
+                        ? Path.Combine(Path.GetTempPath(), "NeonDistrictSaves")
+                        : saveDirectory),
+                equipDefaultWeapons)
+        {
+        }
+
+        public GameDomainSession(
+            ExternalConfigCatalog catalog,
+            AtomicSaveSlotStore saveStore,
+            bool equipDefaultWeapons = true)
+        {
+            if (catalog == null) throw new ArgumentNullException("catalog");
+            if (saveStore == null) throw new ArgumentNullException("saveStore");
+
+            Catalog = catalog;
+            SaveStore = saveStore;
+            ActiveSaveSlot = 0;
+            LastLoadStatus = SaveLoadStatus.NotFound;
+            LastLoadMessage = "Fresh session";
+
+            InitializeFresh(CloneEconomy(catalog.Data.InitialEconomy), equipDefaultWeapons);
+        }
+
+        public static GameDomainSession CreateFromCatalogFile(
+            string catalogPath,
+            string saveDirectory = null,
+            bool equipDefaultWeapons = true)
+        {
+            ExternalConfigCatalog catalog = ExternalConfigCatalog.LoadFromFile(catalogPath);
+            return new GameDomainSession(catalog, saveDirectory, equipDefaultWeapons);
+        }
+
+        public GameSaveSnapshot CaptureSnapshot(int slotIndex, string label = "")
+        {
+            var playerState = new PlayerSaveState
+            {
+                Health = Combat.Health,
+                Armor = Combat.Armor,
+                WantedLevel = Combat.WantedLevel,
+                WantedCooldownRemaining = Combat.WantedCooldownRemaining,
+                ActiveWeaponSlot = Combat.ActiveSlot
+            };
+
+            IReadOnlyList<WeaponSlotState> weapons = Combat.Weapons;
+            for (int i = 0; i < weapons.Count; i++)
+            {
+                WeaponSlotState w = weapons[i];
+                playerState.Weapons.Add(new WeaponSaveState
+                {
+                    SlotIndex = w.SlotIndex,
+                    WeaponId = w.WeaponId,
+                    MagazineAmmo = w.MagazineAmmo,
+                    ReserveAmmo = w.ReserveAmmo
+                });
+            }
+
+            var vehicles = new List<VehicleSaveState>();
+            IReadOnlyList<VehicleRecord> owned = Vehicles.GetAllOwnedVehicles();
+            for (int i = 0; i < owned.Count; i++)
+            {
+                VehicleRecord v = owned[i];
+                vehicles.Add(new VehicleSaveState
+                {
+                    VehicleId = v.VehicleId,
+                    State = v.State,
+                    Durability = v.Durability,
+                    PurchasePrice = v.PurchasePrice,
+                    IsSpawnedInScene = v.IsSpawnedInScene
+                });
+            }
+
+            var factions = new List<FactionSaveState>();
+            IReadOnlyList<FactionStanding> standings = Factions.GetAllStandings();
+            for (int i = 0; i < standings.Count; i++)
+            {
+                FactionStanding f = standings[i];
+                factions.Add(new FactionSaveState
+                {
+                    FactionId = f.FactionId,
+                    Reputation = f.Reputation
+                });
+            }
+
+            var history = new List<ContractSaveState>();
+            IReadOnlyList<ActiveContractState> contractHistory = Contracts.History;
+            for (int i = 0; i < contractHistory.Count; i++)
+            {
+                history.Add(ToContractSaveState(contractHistory[i]));
+            }
+
+            var events = new List<DomainEvent>(EventLog.Count);
+            IReadOnlyList<DomainEvent> logEvents = EventLog.Events;
+            for (int i = 0; i < logEvents.Count; i++)
+            {
+                events.Add(CloneEvent(logEvents[i]));
+            }
+
+            return new GameSaveSnapshot
+            {
+                SlotIndex = slotIndex,
+                Label = label ?? string.Empty,
+                SavedAtUtc = DateTime.UtcNow.ToString("O"),
+                InitialEconomy = CloneEconomy(InitialEconomy),
+                Accounts = Ledger.GetSnapshot(),
+                Player = playerState,
+                Vehicles = vehicles,
+                Factions = factions,
+                ActiveContract = Contracts.HasActiveContract ? ToContractSaveState(Contracts.ActiveContract) : null,
+                ContractHistory = history,
+                Events = events
+            };
+        }
+
+        public SaveSlotWriteResult SaveToSlot(int slotIndex, string label = "")
+        {
+            GameSaveSnapshot snapshot = CaptureSnapshot(slotIndex, label);
+            SaveSlotWriteResult result = SaveStore.SaveSlot(slotIndex, snapshot);
+            if (result.Ok)
+            {
+                ActiveSaveSlot = slotIndex;
+                LastLoadStatus = SaveLoadStatus.LoadedPrimary;
+                LastLoadMessage = "Saved slot " + slotIndex;
+            }
+            return result;
+        }
+
+        public SaveSlotLoadResult LoadFromSlot(int slotIndex)
+        {
+            SaveSlotLoadResult result = SaveStore.LoadSlot(slotIndex);
+            LastLoadStatus = result.Status;
+
+            if (result.LoadedSuccessfully)
+            {
+                RestoreFromSnapshot(result.Snapshot);
+                ActiveSaveSlot = slotIndex;
+                LastLoadMessage = result.Status == SaveLoadStatus.RolledBackToBackup
+                    ? "Rolled back to healthy backup: " + result.PrimaryError
+                    : (result.MigratedFromVersion > 0
+                        ? "Loaded and migrated from schema v" + result.MigratedFromVersion
+                        : "Loaded primary slot " + slotIndex);
+            }
+            else if (result.Status == SaveLoadStatus.CorruptedNoBackup)
+            {
+                LastLoadMessage = "Rejected corrupted save: " + result.PrimaryError;
+            }
+            else
+            {
+                LastLoadMessage = "Save slot " + slotIndex + " not found";
+            }
+
+            return result;
+        }
+
+        public void RestoreFromSnapshot(GameSaveSnapshot snapshot)
+        {
+            if (snapshot == null) throw new ArgumentNullException("snapshot");
+
+            InitialEconomy = CloneEconomy(snapshot.InitialEconomy ?? Catalog.Data.InitialEconomy);
+            EventLog = new DomainEventLog();
+
+            AccountSnapshot targetAccounts = snapshot.Accounts ?? new AccountSnapshot();
+            var savedEvents = new List<DomainEvent>();
+            if (snapshot.Events != null)
+            {
+                for (int i = 0; i < snapshot.Events.Count; i++)
+                {
+                    if (snapshot.Events[i] != null)
+                    {
+                        savedEvents.Add(CloneEvent(snapshot.Events[i]));
+                    }
+                }
+            }
+
+            var orderedEvents = new List<DomainEvent>(savedEvents);
+            orderedEvents.Sort((a, b) => a.SequenceNumber.CompareTo(b.SequenceNumber));
+
+            Ledger = RestoreLedgerFromEvents(InitialEconomy, orderedEvents, targetAccounts);
+            Factions = new FactionReputationService(Catalog, EventLog);
+
+            if (snapshot.Factions != null)
+            {
+                for (int i = 0; i < snapshot.Factions.Count; i++)
+                {
+                    FactionSaveState fs = snapshot.Factions[i];
+                    FactionStanding standing;
+                    if (Factions.TryGetStanding(fs.FactionId, out standing))
+                    {
+                        int delta = fs.Reputation - standing.Reputation;
+                        if (delta != 0)
+                        {
+                            Factions.ApplyReputationDelta(standing.FactionId, delta, "RestoreSnapshot");
+                        }
+                    }
+                }
+            }
+
+            Vehicles = new VehicleRegistry(Catalog, Ledger, EventLog, Factions);
+            var ownedVehicleMap = VehicleOwnedField != null
+                ? VehicleOwnedField.GetValue(Vehicles) as Dictionary<string, VehicleRecord>
+                : null;
+            if (snapshot.Vehicles != null)
+            {
+                for (int i = 0; i < snapshot.Vehicles.Count; i++)
+                {
+                    VehicleSaveState vs = snapshot.Vehicles[i];
+                    Vehicles.RegisterOwnedVehicle(vs.VehicleId, vs.State, vs.Durability);
+                    if (ownedVehicleMap != null && vs.PurchasePrice > 0)
+                    {
+                        VehicleRecord rec;
+                        if (ownedVehicleMap.TryGetValue(vs.VehicleId, out rec))
+                        {
+                            rec.PurchasePrice = vs.PurchasePrice;
+                        }
+                    }
+                }
+            }
+            RestoreVehicleHistoryFromEvents(orderedEvents);
+
+            bool hasSavedWeapons = snapshot.Player != null && snapshot.Player.Weapons != null && snapshot.Player.Weapons.Count > 0;
+            Combat = new PlayerCombatModel(Catalog, Ledger, EventLog, !hasSavedWeapons);
+            if (snapshot.Player != null)
+            {
+                Combat.SetHealth(snapshot.Player.Health);
+                Combat.SetArmor(snapshot.Player.Armor);
+                if (snapshot.Player.WantedLevel > 0)
+                {
+                    Combat.AddWantedHeat(snapshot.Player.WantedLevel, "RestoreSnapshot");
+                }
+
+                if (hasSavedWeapons)
+                {
+                    for (int i = 0; i < snapshot.Player.Weapons.Count; i++)
+                    {
+                        WeaponSaveState ws = snapshot.Player.Weapons[i];
+                        WeaponConfig wcfg;
+                        if (Catalog.TryGetWeapon(ws.WeaponId, out wcfg))
+                        {
+                            Combat.EquipWeapon(wcfg, ws.MagazineAmmo, ws.ReserveAmmo);
+                        }
+                    }
+                    Combat.SwitchWeapon(snapshot.Player.ActiveWeaponSlot);
+                }
+            }
+
+            Contracts = new ContractStateMachine(Catalog, Ledger, Factions, Vehicles, EventLog);
+            RestoreContractsFromSnapshotAndEvents(snapshot, orderedEvents);
+
+            // Restore the exact saved event log so sequence numbers continue cleanly from N+1
+            EventLog.LoadEvents(savedEvents);
+        }
+
+        private AccountLedger RestoreLedgerFromEvents(
+            InitialEconomyConfig initialEconomy,
+            List<DomainEvent> orderedEvents,
+            AccountSnapshot targetAccounts)
+        {
+            var replayed = new AccountLedger(initialEconomy, Catalog, EventLog);
+            bool replayedOk = true;
+
+            for (int i = 0; i < orderedEvents.Count; i++)
+            {
+                DomainEvent evt = orderedEvents[i];
+                if (evt == null) continue;
+
+                LedgerResult res = null;
+                switch (evt.EventType)
+                {
+                    case DomainEventType.LedgerIncome:
+                        if (evt.ToAccount.HasValue)
+                        {
+                            res = replayed.RecordIncome(evt.ToAccount.Value, evt.Amount, evt.Purpose, evt.IdempotencyKey, evt.Reason);
+                        }
+                        break;
+                    case DomainEventType.LedgerExpense:
+                        if (evt.FromAccount.HasValue)
+                        {
+                            res = replayed.RecordExpense(evt.FromAccount.Value, evt.Amount, evt.Purpose, evt.IdempotencyKey, evt.Reason);
+                        }
+                        break;
+                    case DomainEventType.LedgerTransfer:
+                        if (evt.FromAccount.HasValue && evt.ToAccount.HasValue)
+                        {
+                            res = replayed.Transfer(evt.FromAccount.Value, evt.ToAccount.Value, evt.Amount, evt.Purpose, evt.IdempotencyKey, evt.Reason);
+                        }
+                        break;
+                    case DomainEventType.LedgerEscrowLock:
+                        if (evt.FromAccount.HasValue)
+                        {
+                            res = replayed.LockEscrow(evt.FromAccount.Value, evt.Amount, evt.IdempotencyKey, evt.Reason);
+                        }
+                        break;
+                    case DomainEventType.LedgerEscrowRefund:
+                        if (evt.ToAccount.HasValue)
+                        {
+                            res = replayed.RefundEscrow(evt.ToAccount.Value, evt.Amount, evt.IdempotencyKey, evt.Reason);
+                        }
+                        break;
+                    case DomainEventType.LedgerEscrowForfeit:
+                        res = replayed.ForfeitEscrow(evt.Amount, evt.IdempotencyKey, evt.Reason);
+                        break;
+                    case DomainEventType.LedgerLaunder:
+                        res = replayed.LaunderDirtyMoney(evt.Amount, evt.WantedLevel, evt.ChannelId, evt.IdempotencyKey, evt.Reason);
+                        break;
+                }
+
+                if (res != null && !res.Ok)
+                {
+                    replayedOk = false;
+                    break;
+                }
+            }
+
+            if (replayedOk
+                && replayed.Cash == targetAccounts.Cash
+                && replayed.Bank == targetAccounts.Bank
+                && replayed.Dirty == targetAccounts.Dirty
+                && replayed.Escrow == targetAccounts.Escrow)
+            {
+                return replayed;
+            }
+
+            return new AccountLedger(
+                targetAccounts.Cash,
+                targetAccounts.Bank,
+                targetAccounts.Dirty,
+                targetAccounts.Escrow,
+                Catalog,
+                EventLog);
+        }
+
+        private void RestoreVehicleHistoryFromEvents(List<DomainEvent> orderedEvents)
+        {
+            var soldSet = VehicleSoldField != null
+                ? VehicleSoldField.GetValue(Vehicles) as HashSet<string>
+                : null;
+            var idempotentOps = VehicleIdempotentOpsField != null
+                ? VehicleIdempotentOpsField.GetValue(Vehicles) as Dictionary<string, VehicleOperationResult>
+                : null;
+
+            var txByKey = new Dictionary<string, LedgerTransaction>(StringComparer.Ordinal);
+            IReadOnlyList<LedgerTransaction> transactions = Ledger.Transactions;
+            for (int i = 0; i < transactions.Count; i++)
+            {
+                LedgerTransaction tx = transactions[i];
+                if (tx != null && !string.IsNullOrEmpty(tx.IdempotencyKey))
+                {
+                    txByKey[tx.IdempotencyKey] = tx;
+                }
+            }
+
+            var trackedSold = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < orderedEvents.Count; i++)
+            {
+                DomainEvent evt = orderedEvents[i];
+                if (evt == null || evt.EventType != DomainEventType.VehicleStateChanged || evt.Metadata == null)
+                {
+                    continue;
+                }
+
+                string vehicleId = evt.AggregateId;
+                if (string.IsNullOrEmpty(vehicleId)) continue;
+
+                string action;
+                evt.Metadata.TryGetValue("action", out action);
+                if (string.Equals(action, "Sell", StringComparison.Ordinal))
+                {
+                    trackedSold.Add(vehicleId);
+                }
+                else if (string.Equals(action, "Purchase", StringComparison.Ordinal)
+                    || string.Equals(action, "Register", StringComparison.Ordinal))
+                {
+                    trackedSold.Remove(vehicleId);
+                }
+
+                if (idempotentOps != null && !string.IsNullOrEmpty(evt.IdempotencyKey))
+                {
+                    VehicleRecord recSnapshot;
+                    if (!Vehicles.TryGetVehicle(vehicleId, out recSnapshot))
+                    {
+                        VehicleConfig cfg;
+                        if (Catalog.TryGetVehicle(vehicleId, out cfg))
+                        {
+                            VehicleState parsedState = VehicleState.GarageParked;
+                            string toStateStr;
+                            if (evt.Metadata.TryGetValue("toState", out toStateStr))
+                            {
+                                Enum.TryParse(toStateStr, out parsedState);
+                            }
+
+                            int durability = cfg.MaxDurability;
+                            string durStr;
+                            if (evt.Metadata.TryGetValue("durability", out durStr))
+                            {
+                                int.TryParse(durStr, out durability);
+                            }
+
+                            recSnapshot = new VehicleRecord
+                            {
+                                VehicleId = cfg.Id,
+                                DisplayName = cfg.DisplayName,
+                                VehicleClass = cfg.VehicleClass,
+                                State = parsedState,
+                                Durability = durability,
+                                MaxDurability = cfg.MaxDurability,
+                                PurchasePrice = cfg.Price,
+                                RepairCostBase = cfg.RepairCostBase,
+                                ImpoundFine = cfg.ImpoundFine,
+                                IsSpawnedInScene = parsedState == VehicleState.StreetInUse
+                            };
+                        }
+                    }
+
+                    LedgerTransaction matchedTx;
+                    LedgerResult ledgerRes = txByKey.TryGetValue(evt.IdempotencyKey, out matchedTx)
+                        ? LedgerResult.Success(matchedTx)
+                        : null;
+                    idempotentOps[evt.IdempotencyKey] = VehicleOperationResult.Success(recSnapshot, ledgerRes);
+                }
+            }
+
+            if (soldSet != null)
+            {
+                foreach (string soldId in trackedSold)
+                {
+                    if (!Vehicles.IsOwned(soldId))
+                    {
+                        soldSet.Add(soldId);
+                    }
+                }
+            }
+        }
+
+        private void RestoreContractsFromSnapshotAndEvents(GameSaveSnapshot snapshot, List<DomainEvent> orderedEvents)
+        {
+            var historyList = ContractHistoryField != null
+                ? ContractHistoryField.GetValue(Contracts) as List<ActiveContractState>
+                : null;
+            var idempotentOps = ContractIdempotentOpsField != null
+                ? ContractIdempotentOpsField.GetValue(Contracts) as Dictionary<string, ContractOperationResult>
+                : null;
+
+            var statesByRunId = new Dictionary<string, ActiveContractState>(StringComparer.Ordinal);
+            long maxRunNumber = 0;
+
+            if (historyList != null)
+            {
+                if (snapshot.ContractHistory != null && snapshot.ContractHistory.Count > 0)
+                {
+                    for (int i = 0; i < snapshot.ContractHistory.Count; i++)
+                    {
+                        ActiveContractState restored = FromContractSaveState(snapshot.ContractHistory[i]);
+                        if (restored == null) continue;
+                        historyList.Add(restored);
+                        if (!string.IsNullOrEmpty(restored.RunId))
+                        {
+                            statesByRunId[restored.RunId] = restored;
+                            maxRunNumber = Math.Max(maxRunNumber, ParseRunNumber(restored.RunId));
+                        }
+                    }
+                }
+                else
+                {
+                    // Reconstruct terminal contract history from events when snapshot.ContractHistory is empty
+                    var reconstructed = new Dictionary<string, ActiveContractState>(StringComparer.Ordinal);
+                    for (int i = 0; i < orderedEvents.Count; i++)
+                    {
+                        DomainEvent evt = orderedEvents[i];
+                        if (evt == null || evt.EventType != DomainEventType.ContractStageChanged || evt.Metadata == null)
+                        {
+                            continue;
+                        }
+
+                        string runId;
+                        evt.Metadata.TryGetValue("runId", out runId);
+                        if (string.IsNullOrEmpty(runId)) continue;
+
+                        string contractId;
+                        if (!evt.Metadata.TryGetValue("contractId", out contractId) || string.IsNullOrEmpty(contractId))
+                        {
+                            contractId = evt.AggregateId;
+                        }
+
+                        ContractStage toStage;
+                        string toStageStr;
+                        if (!evt.Metadata.TryGetValue("toStage", out toStageStr) || !Enum.TryParse(toStageStr, out toStage))
+                        {
+                            continue;
+                        }
+
+                        ContractApproach approach = ContractApproach.None;
+                        string approachStr;
+                        if (evt.Metadata.TryGetValue("approach", out approachStr))
+                        {
+                            Enum.TryParse(approachStr, out approach);
+                        }
+
+                        ActiveContractState state;
+                        if (!reconstructed.TryGetValue(runId, out state))
+                        {
+                            ContractConfig cfg;
+                            bool hasCfg = Catalog.TryGetContract(contractId, out cfg);
+                            state = new ActiveContractState
+                            {
+                                RunId = runId,
+                                ContractId = hasCfg ? cfg.Id : contractId,
+                                Title = hasCfg ? cfg.Title : string.Empty,
+                                FactionId = hasCfg ? cfg.FactionId : string.Empty,
+                                RivalFactionId = hasCfg ? cfg.RivalFactionId : string.Empty,
+                                DepositAccount = AccountType.Cash,
+                                LockedDeposit = hasCfg ? cfg.DepositAmount : 0,
+                                InvolvedVehicleId = string.Empty
+                            };
+                            reconstructed[runId] = state;
+                        }
+
+                        state.Stage = toStage;
+                        if (approach != ContractApproach.None)
+                        {
+                            state.Approach = approach;
+                        }
+
+                        if (toStage == ContractStage.Completed || toStage == ContractStage.Aborted || toStage == ContractStage.Failed)
+                        {
+                            state.EscrowSettled = true;
+                            if (toStage == ContractStage.Completed)
+                            {
+                                state.RewardClaimed = true;
+                            }
+                            historyList.Add(state);
+                            statesByRunId[runId] = state;
+                            maxRunNumber = Math.Max(maxRunNumber, ParseRunNumber(runId));
+                        }
+                    }
+                }
+            }
+
+            ContractSaveState ac = snapshot.ActiveContract;
+            ActiveContractState restoredActive = null;
+            if (ac != null
+                && ac.Stage != ContractStage.Inactive
+                && ac.Stage != ContractStage.Completed
+                && ac.Stage != ContractStage.Aborted
+                && ac.Stage != ContractStage.Failed)
+            {
+                restoredActive = FromContractSaveState(ac);
+                if (restoredActive != null && ContractActiveField != null)
+                {
+                    ContractActiveField.SetValue(Contracts, restoredActive);
+                    if (!string.IsNullOrEmpty(restoredActive.RunId))
+                    {
+                        statesByRunId[restoredActive.RunId] = restoredActive;
+                        maxRunNumber = Math.Max(maxRunNumber, ParseRunNumber(restoredActive.RunId));
+                    }
+                }
+            }
+
+            if (ContractNextRunNumberField != null)
+            {
+                long countBasedNext = (historyList != null ? historyList.Count : 0) + (restoredActive != null ? 1 : 0) + 1;
+                long nextRunNumber = Math.Max(maxRunNumber + 1, countBasedNext);
+                ContractNextRunNumberField.SetValue(Contracts, nextRunNumber);
+            }
+
+            if (idempotentOps != null)
+            {
+                for (int i = 0; i < orderedEvents.Count; i++)
+                {
+                    DomainEvent evt = orderedEvents[i];
+                    if (evt == null
+                        || evt.EventType != DomainEventType.ContractStageChanged
+                        || string.IsNullOrEmpty(evt.IdempotencyKey))
+                    {
+                        continue;
+                    }
+
+                    ActiveContractState matched = null;
+                    string runId = null;
+                    if (evt.Metadata != null && evt.Metadata.TryGetValue("runId", out runId) && !string.IsNullOrEmpty(runId))
+                    {
+                        statesByRunId.TryGetValue(runId, out matched);
+                    }
+
+                    if (matched == null)
+                    {
+                        string contractId = evt.AggregateId;
+                        if (evt.Metadata != null && evt.Metadata.ContainsKey("contractId"))
+                        {
+                            contractId = evt.Metadata["contractId"];
+                        }
+                        ContractStage toStage = ContractStage.Inactive;
+                        string toStageStr;
+                        if (evt.Metadata != null && evt.Metadata.TryGetValue("toStage", out toStageStr))
+                        {
+                            Enum.TryParse(toStageStr, out toStage);
+                        }
+                        ContractApproach approach = ContractApproach.None;
+                        string approachStr;
+                        if (evt.Metadata != null && evt.Metadata.TryGetValue("approach", out approachStr))
+                        {
+                            Enum.TryParse(approachStr, out approach);
+                        }
+
+                        ContractConfig cfg;
+                        bool hasCfg = Catalog.TryGetContract(contractId, out cfg);
+                        matched = new ActiveContractState
+                        {
+                            RunId = runId ?? string.Empty,
+                            ContractId = hasCfg ? cfg.Id : (contractId ?? string.Empty),
+                            Title = hasCfg ? cfg.Title : string.Empty,
+                            FactionId = hasCfg ? cfg.FactionId : string.Empty,
+                            RivalFactionId = hasCfg ? cfg.RivalFactionId : string.Empty,
+                            Stage = toStage,
+                            Approach = approach,
+                            InvolvedVehicleId = string.Empty
+                        };
+                    }
+
+                    idempotentOps[evt.IdempotencyKey] = ContractOperationResult.Success(matched);
+                }
+            }
+        }
+
+        private ActiveContractState FromContractSaveState(ContractSaveState cs)
+        {
+            if (cs == null) return null;
+
+            string resolvedId = Contracts != null ? Contracts.ResolveContractId(cs.ContractId) : cs.ContractId;
+            if (string.IsNullOrEmpty(resolvedId))
+            {
+                resolvedId = cs.ContractId ?? string.Empty;
+            }
+
+            ContractConfig cfg;
+            bool hasCfg = Catalog.TryGetContract(resolvedId, out cfg);
+
+            return new ActiveContractState
+            {
+                RunId = cs.RunId ?? string.Empty,
+                ContractId = hasCfg ? cfg.Id : resolvedId,
+                Title = hasCfg ? cfg.Title : string.Empty,
+                FactionId = hasCfg ? cfg.FactionId : string.Empty,
+                RivalFactionId = hasCfg ? cfg.RivalFactionId : string.Empty,
+                Stage = cs.Stage,
+                Approach = cs.Approach,
+                DepositAccount = cs.DepositAccount,
+                LockedDeposit = cs.LockedDeposit,
+                InvolvedVehicleId = cs.InvolvedVehicleId ?? string.Empty,
+                RewardClaimed = cs.RewardClaimed,
+                EscrowSettled = cs.EscrowSettled,
+                DirtyRewardPaid = cs.DirtyRewardPaid,
+                CleanRewardPaid = cs.CleanRewardPaid,
+                DepositForfeited = cs.DepositForfeited,
+                DepositRefunded = cs.DepositRefunded
+            };
+        }
+
+        private static long ParseRunNumber(string runId)
+        {
+            if (string.IsNullOrEmpty(runId)) return 0;
+            const string prefix = "run_";
+            string digits = runId.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                ? runId.Substring(prefix.Length)
+                : runId;
+            long parsed;
+            return long.TryParse(digits, out parsed) && parsed > 0 ? parsed : 0;
+        }
+
+        public ReplayAuditReport RunDeterministicReplayAudit()
+        {
+            return _replayEngine.Verify(
+                Catalog,
+                InitialEconomy,
+                EventLog.Events,
+                Ledger.GetSnapshot(),
+                Vehicles.GetAllOwnedVehicles(),
+                Factions.GetAllStandings());
+        }
+
+        public DomainAuditSummary GetAuditSummary()
+        {
+            LedgerConservationReport ledgerReport = Ledger.VerifyConservation();
+            ReplayAuditReport replayReport = RunDeterministicReplayAudit();
+            bool vehiclesCompliant = Vehicles.VerifyCompliance();
+            bool factionsInBounds = Factions.VerifyBounds();
+            bool combatInBounds = Combat.VerifyBounds();
+            bool eventLogMonotonic = EventLog.VerifyMonotonicSequence();
+
+            List<SaveSlotHealthReport> slotReports = SaveStore.InspectExistingSlots();
+            bool anyUnrecoverableSlot = false;
+            for (int i = 0; i < slotReports.Count; i++)
+            {
+                if (!slotReports[i].IsRecoverable)
+                {
+                    anyUnrecoverableSlot = true;
+                    break;
+                }
+            }
+
+            bool saveHealthOk = LastLoadStatus != SaveLoadStatus.CorruptedNoBackup && !anyUnrecoverableSlot;
+            string saveHealthSummary = saveHealthOk
+                ? (string.IsNullOrEmpty(LastLoadMessage) ? "All save slots healthy" : LastLoadMessage)
+                : (string.IsNullOrEmpty(LastLoadMessage) ? "Corrupted save detected" : LastLoadMessage);
+
+            ActiveContractState active = Contracts.ActiveContract;
+            bool allPassed = ledgerReport.IsValid
+                && replayReport.IsConsistent
+                && vehiclesCompliant
+                && factionsInBounds
+                && combatInBounds
+                && eventLogMonotonic
+                && saveHealthOk;
+
+            return new DomainAuditSummary
+            {
+                AllChecksPassed = allPassed,
+                LedgerReport = ledgerReport,
+                ReplayReport = replayReport,
+                VehiclesCompliant = vehiclesCompliant,
+                OwnedVehicleCount = Vehicles.OwnedCount,
+                FactionsInBounds = factionsInBounds,
+                CombatInBounds = combatInBounds,
+                EventLogMonotonic = eventLogMonotonic,
+                EventCount = EventLog.Count,
+                HasActiveContract = active != null,
+                ActiveContractId = active != null ? active.ContractId : string.Empty,
+                ActiveContractStage = active != null ? active.Stage : ContractStage.Inactive,
+                ActiveSaveSlot = ActiveSaveSlot,
+                LastLoadStatus = LastLoadStatus,
+                SaveHealthOk = saveHealthOk,
+                SaveHealthSummary = saveHealthSummary,
+                SlotHealthReports = slotReports.AsReadOnly()
+            };
+        }
+
+        private void InitializeFresh(InitialEconomyConfig initialEconomy, bool equipDefaultWeapons)
+        {
+            InitialEconomy = initialEconomy;
+            EventLog = new DomainEventLog();
+            Ledger = new AccountLedger(InitialEconomy, Catalog, EventLog);
+            Factions = new FactionReputationService(Catalog, EventLog);
+            Vehicles = new VehicleRegistry(Catalog, Ledger, EventLog, Factions);
+            Contracts = new ContractStateMachine(Catalog, Ledger, Factions, Vehicles, EventLog);
+            Combat = new PlayerCombatModel(Catalog, Ledger, EventLog, equipDefaultWeapons);
+        }
+
+        private static InitialEconomyConfig CloneEconomy(InitialEconomyConfig source)
+        {
+            if (source == null) return new InitialEconomyConfig();
+            return new InitialEconomyConfig
+            {
+                Cash = source.Cash,
+                Bank = source.Bank,
+                Dirty = source.Dirty,
+                Escrow = source.Escrow
+            };
+        }
+
+        private static ContractSaveState ToContractSaveState(ActiveContractState state)
+        {
+            return new ContractSaveState
+            {
+                RunId = state.RunId,
+                ContractId = state.ContractId,
+                Stage = state.Stage,
+                Approach = state.Approach,
+                DepositAccount = state.DepositAccount,
+                LockedDeposit = state.LockedDeposit,
+                InvolvedVehicleId = state.InvolvedVehicleId,
+                RewardClaimed = state.RewardClaimed,
+                EscrowSettled = state.EscrowSettled,
+                DirtyRewardPaid = state.DirtyRewardPaid,
+                CleanRewardPaid = state.CleanRewardPaid,
+                DepositForfeited = state.DepositForfeited,
+                DepositRefunded = state.DepositRefunded
+            };
+        }
+
+        private static DomainEvent CloneEvent(DomainEvent e)
+        {
+            return new DomainEvent
+            {
+                SequenceNumber = e.SequenceNumber,
+                EventId = e.EventId,
+                EventType = e.EventType,
+                TimestampUtc = e.TimestampUtc,
+                AggregateId = e.AggregateId,
+                IdempotencyKey = e.IdempotencyKey,
+                FromAccount = e.FromAccount,
+                ToAccount = e.ToAccount,
+                Purpose = e.Purpose,
+                Amount = e.Amount,
+                FeeAmount = e.FeeAmount,
+                WantedLevel = e.WantedLevel,
+                ChannelId = e.ChannelId,
+                Reason = e.Reason,
+                Metadata = e.Metadata != null
+                    ? new Dictionary<string, string>(e.Metadata, StringComparer.Ordinal)
+                    : new Dictionary<string, string>(StringComparer.Ordinal)
+            };
+        }
+    }
+}

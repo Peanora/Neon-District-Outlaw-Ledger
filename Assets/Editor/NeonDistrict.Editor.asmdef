@@ -1,0 +1,19 @@
+{
+  "name": "NeonDistrict.Editor",
+  "rootNamespace": "NeonDistrict.Editor",
+  "references": [
+    "NeonDistrict.World",
+    "NeonDistrict.Gameplay"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

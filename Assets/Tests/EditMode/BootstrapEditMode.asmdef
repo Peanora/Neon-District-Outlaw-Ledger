@@ -1,0 +1,9 @@
+{
+  "name": "BootstrapEditMode",
+  "optionalUnityReferences": [
+    "TestAssemblies"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ]
+}

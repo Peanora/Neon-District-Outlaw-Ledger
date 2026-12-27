@@ -1,0 +1,10 @@
+{
+  "name": "BootstrapPlayMode",
+  "optionalUnityReferences": [
+    "TestAssemblies"
+  ],
+  "references": [
+    "Unity.InputSystem"
+  ],
+  "includePlatforms": []
+}

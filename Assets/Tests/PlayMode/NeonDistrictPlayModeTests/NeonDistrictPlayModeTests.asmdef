@@ -1,0 +1,22 @@
+{
+  "name": "NeonDistrictPlayModeTests",
+  "rootNamespace": "NeonDistrict.Tests.PlayMode",
+  "references": [
+    "NeonDistrict.Core",
+    "NeonDistrict.World",
+    "NeonDistrict.Gameplay",
+    "Unity.InputSystem"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": false,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false,
+  "optionalUnityReferences": [
+    "TestAssemblies"
+  ]
+}

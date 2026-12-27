@@ -1,0 +1,24 @@
+{
+  "name": "NeonDistrictUiIntegrationTests",
+  "rootNamespace": "NeonDistrict.Tests.PlayMode.UI",
+  "references": [
+    "NeonDistrict.Core",
+    "NeonDistrict.World",
+    "NeonDistrict.Gameplay",
+    "NeonDistrict.UI",
+    "Unity.InputSystem",
+    "UnityEngine.UI"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": false,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false,
+  "optionalUnityReferences": [
+    "TestAssemblies"
+  ]
+}

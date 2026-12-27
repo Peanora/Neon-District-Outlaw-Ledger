@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "name": "MetroViceUnity",
+  "archetype": "unity-game",
+  "stackPreset": "unity-urp",
+  "languages": [
+    "csharp"
+  ],
+  "frameworks": [
+    "Unity",
+    "URP",
+    "InputSystem",
+    "AI.Navigation",
+    "uGUI"
+  ],
+  "commands": {
+    "test": "node scripts/run-unity-tests.mjs"
+  },
+  "externalAssets": [
+    {
+      "mount": "Assets/ExternalAssets/Realistic",
+      "source": "E:\\Unity_Assets\\CuratedRealistic",
+      "readOnly": true
+    }
+  ],
+  "runtimeProof": {
+    "required": true,
+    "runtime": "unity",
+    "requirePlayerExperience": true,
+    "report": "visual-qa/runtime-proof.json"
+  },
+  "visualPolish": {
+    "enabled": true,
+    "minPasses": 1,
+    "maxPasses": 3,
+    "targetStyle": "modern photorealistic open-world city (Unity 6 URP PBR)"
+  },
+  "mcpTools": [
+    "taskflow-local-unity"
+  ],
+  "mcpVerifiers": [
+    {
+      "id": "unity-editor-ready",
+      "serverId": "taskflow-local-unity",
+      "tool": "editor.status",
+      "level": "L2_ENGINEERING"
+    },
+    {
+      "id": "unity-compile-clean",
+      "serverId": "taskflow-local-unity",
+      "tool": "script.recompile_status",
+      "level": "L2_ENGINEERING"
+    },
+    {
+      "id": "unity-console-clean",
+      "serverId": "taskflow-local-unity",
+      "tool": "console.status",
+      "level": "L2_ENGINEERING"
+    }
+  ]
+}

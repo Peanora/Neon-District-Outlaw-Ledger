@@ -1,0 +1,14 @@
+/[Ll]ibrary/
+/[Tt]emp/
+/[Oo]bj/
+/[Ll]ogs/
+/[Uu]serSettings/
+/[Bb]uild*/
+/.vs/
+/.idea/
+*.csproj
+*.sln*
+import.log
+Assets/ExternalAssets/
+/Assets/ExternalAssets
+Assets/ExternalAssets.meta

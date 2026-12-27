@@ -1,0 +1,20 @@
+{
+  "name": "NeonDistrict.UI",
+  "rootNamespace": "NeonDistrict.UI",
+  "references": [
+    "NeonDistrict.Core",
+    "NeonDistrict.World",
+    "NeonDistrict.Gameplay",
+    "Unity.InputSystem",
+    "UnityEngine.UI"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

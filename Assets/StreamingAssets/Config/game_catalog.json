@@ -1,0 +1,273 @@
+{
+  "configVersion": 1,
+  "initialEconomy": {
+    "cash": 2500,
+    "bank": 12000,
+    "dirty": 0,
+    "escrow": 0
+  },
+  "limits": {
+    "maxHealth": 100,
+    "maxArmor": 100,
+    "minWantedLevel": 0,
+    "maxWantedLevel": 5,
+    "minReputation": -100,
+    "maxReputation": 100,
+    "wantedDecaySecondsPerStar": 25
+  },
+  "factions": [
+    {
+      "id": "street_guild",
+      "displayName": "街区商会",
+      "initialReputation": 10,
+      "hostileThreshold": -40,
+      "friendlyThreshold": 30,
+      "maxDiscountRate": 0.20,
+      "maxMarkupRate": 0.35
+    },
+    {
+      "id": "underground_crew",
+      "displayName": "地下车队",
+      "initialReputation": 5,
+      "hostileThreshold": -35,
+      "friendlyThreshold": 25,
+      "maxDiscountRate": 0.25,
+      "maxMarkupRate": 0.30
+    },
+    {
+      "id": "industrial_syndicate",
+      "displayName": "工业武装",
+      "initialReputation": 0,
+      "hostileThreshold": -30,
+      "friendlyThreshold": 35,
+      "maxDiscountRate": 0.22,
+      "maxMarkupRate": 0.40
+    }
+  ],
+  "vehicles": [
+    {
+      "id": "veh_sedan_01",
+      "displayName": "日常轿车",
+      "vehicleClass": "Sedan",
+      "price": 8000,
+      "repairCostBase": 600,
+      "impoundFine": 1200,
+      "maxDurability": 100,
+      "topSpeed": 34.0,
+      "acceleration": 12.0,
+      "handling": 1.0,
+      "nitroCapacity": 50.0,
+      "requiredFactionId": "street_guild",
+      "minReputation": -20,
+      "assetPath": "Assets/ExternalAssets/Realistic/Vehicles/Sedan"
+    },
+    {
+      "id": "veh_sports_01",
+      "displayName": "高速跑车",
+      "vehicleClass": "SportsCoupe",
+      "price": 28000,
+      "repairCostBase": 1800,
+      "impoundFine": 3500,
+      "maxDurability": 85,
+      "topSpeed": 48.0,
+      "acceleration": 19.5,
+      "handling": 1.25,
+      "nitroCapacity": 100.0,
+      "requiredFactionId": "underground_crew",
+      "minReputation": 15,
+      "assetPath": "Assets/ExternalAssets/Realistic/Vehicles/SportsCoupe"
+    },
+    {
+      "id": "veh_police_01",
+      "displayName": "重装警车",
+      "vehicleClass": "ArmoredPolice",
+      "price": 42000,
+      "repairCostBase": 2400,
+      "impoundFine": 5000,
+      "maxDurability": 180,
+      "topSpeed": 40.0,
+      "acceleration": 14.5,
+      "handling": 0.9,
+      "nitroCapacity": 70.0,
+      "requiredFactionId": "industrial_syndicate",
+      "minReputation": 25,
+      "assetPath": "Assets/ExternalAssets/Realistic/Vehicles/ArmoredPolice"
+    }
+  ],
+  "weapons": [
+    {
+      "id": "wpn_ak47",
+      "displayName": "战术突击步枪 AK-47",
+      "weaponType": "Rifle",
+      "price": 6500,
+      "ammoPricePerMag": 240,
+      "magazineSize": 30,
+      "maxReserveAmmo": 180,
+      "damage": 28,
+      "fireRate": 9.5,
+      "recoil": 1.4,
+      "spread": 0.035,
+      "range": 95.0,
+      "assetPath": "Assets/ExternalAssets/Realistic/Weapons/AK47_Tactical"
+    },
+    {
+      "id": "wpn_m9a1",
+      "displayName": "战术手枪 M9A1",
+      "weaponType": "Pistol",
+      "price": 1800,
+      "ammoPricePerMag": 90,
+      "magazineSize": 15,
+      "maxReserveAmmo": 120,
+      "damage": 18,
+      "fireRate": 5.0,
+      "recoil": 0.7,
+      "spread": 0.02,
+      "range": 55.0,
+      "assetPath": "Assets/ExternalAssets/Realistic/Weapons/M9A1_Tactical"
+    },
+    {
+      "id": "wpn_bat",
+      "displayName": "重型棒球棍",
+      "weaponType": "Melee",
+      "price": 400,
+      "ammoPricePerMag": 0,
+      "magazineSize": 0,
+      "maxReserveAmmo": 0,
+      "damage": 35,
+      "fireRate": 1.8,
+      "recoil": 0.0,
+      "spread": 0.0,
+      "range": 2.4,
+      "assetPath": "Assets/ExternalAssets/Realistic/Props_PolyHaven/baseball_bat"
+    }
+  ],
+  "armorItems": [
+    {
+      "id": "armor_light",
+      "displayName": "轻型防弹背心",
+      "price": 1200,
+      "armorRestore": 50
+    },
+    {
+      "id": "armor_heavy",
+      "displayName": "重型战术护甲",
+      "price": 2600,
+      "armorRestore": 100
+    }
+  ],
+  "contracts": [
+    {
+      "id": "contract_convoy_heist",
+      "title": "高价值加密车队抢运",
+      "description": "在商业中心主干道拦截加密押运车队，夺取数据箱并安全撤离至安全屋。",
+      "factionId": "underground_crew",
+      "rivalFactionId": "street_guild",
+      "minReputation": -10,
+      "depositAmount": 1500,
+      "baseDirtyReward": 9500,
+      "stealthBonusDirty": 2000,
+      "assaultBonusDirty": 3500,
+      "cleanBonusCash": 1000,
+      "timeLimitSeconds": 300,
+      "repGainOnSuccess": 15,
+      "repLossOnFail": 10,
+      "rivalRepDelta": -8,
+      "forfeitRatioOnAbort": 0.5,
+      "stages": [
+        "准备/踩点",
+        "现场执行",
+        "逃逸撤离",
+        "结算销赃"
+      ]
+    },
+    {
+      "id": "contract_dock_infiltration",
+      "title": "工业码头机密窃取",
+      "description": "潜入或强攻工业码头集装箱仓库，提取高危军工账本并摆脱警方追捕。",
+      "factionId": "street_guild",
+      "rivalFactionId": "industrial_syndicate",
+      "minReputation": 0,
+      "depositAmount": 2000,
+      "baseDirtyReward": 13000,
+      "stealthBonusDirty": 3000,
+      "assaultBonusDirty": 4500,
+      "cleanBonusCash": 1500,
+      "timeLimitSeconds": 360,
+      "repGainOnSuccess": 18,
+      "repLossOnFail": 12,
+      "rivalRepDelta": -10,
+      "forfeitRatioOnAbort": 0.6,
+      "stages": [
+        "准备/踩点",
+        "现场执行",
+        "逃逸撤离",
+        "结算销赃"
+      ]
+    },
+    {
+      "id": "contract_alley_intercept",
+      "title": "公寓巷道黑市截货",
+      "description": "在公寓住宅巷道区伏击黑市交接点，截获走私货箱并经隐蔽路线撤离。",
+      "factionId": "industrial_syndicate",
+      "rivalFactionId": "underground_crew",
+      "minReputation": -15,
+      "depositAmount": 1000,
+      "baseDirtyReward": 7500,
+      "stealthBonusDirty": 1800,
+      "assaultBonusDirty": 2800,
+      "cleanBonusCash": 800,
+      "timeLimitSeconds": 240,
+      "repGainOnSuccess": 12,
+      "repLossOnFail": 8,
+      "rivalRepDelta": -6,
+      "forfeitRatioOnAbort": 0.5,
+      "stages": [
+        "准备/踩点",
+        "现场执行",
+        "逃逸撤离",
+        "结算销赃"
+      ]
+    }
+  ],
+  "launderChannels": [
+    {
+      "id": "safehouse_terminal",
+      "displayName": "安全屋洗钱终端",
+      "baseFeeRate": 0.15,
+      "wantedSurchargePerStar": 0.04,
+      "maxFeeRate": 0.55,
+      "cooldownSeconds": 30,
+      "minAmount": 100,
+      "maxAmount": 100000,
+      "targetAccount": "Bank",
+      "requiredFactionId": "",
+      "minReputation": -100
+    },
+    {
+      "id": "blackmarket_broker",
+      "displayName": "黑市现金渠道",
+      "baseFeeRate": 0.22,
+      "wantedSurchargePerStar": 0.05,
+      "maxFeeRate": 0.65,
+      "cooldownSeconds": 10,
+      "minAmount": 100,
+      "maxAmount": 250000,
+      "targetAccount": "Cash",
+      "requiredFactionId": "",
+      "minReputation": -100
+    },
+    {
+      "id": "chamber_shell",
+      "displayName": "商会空壳账目",
+      "baseFeeRate": 0.10,
+      "wantedSurchargePerStar": 0.03,
+      "maxFeeRate": 0.45,
+      "cooldownSeconds": 60,
+      "minAmount": 500,
+      "maxAmount": 500000,
+      "targetAccount": "Bank",
+      "requiredFactionId": "street_guild",
+      "minReputation": 20
+    }
+  ]
+}
