@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using NeonDistrict.Core.Contracts;
+using NeonDistrict.Core.Models;
 using UnityEngine;
 
 namespace NeonDistrict.UI.Core
@@ -216,6 +218,19 @@ namespace NeonDistrict.UI.Core
 
         public bool ShowOnboarding = true;
         public string OnboardingTitle = "新手引导 · 法外账本";
-        public string OnboardingBody = "WASD 移动 / Shift 冲刺 / C 蹲伏 / 空格 跳跃\nM 战术地图合约 · Tab 洗钱终端 · G 车库配装 · B 黑市声望 · F9 总账核查";
+        public string OnboardingBody = "WASD 移动 / Shift 冲刺 / C 蹲伏 / 空格 跳跃\nM 战术地图合约 · Tab 洗钱终端 · G 车库配装 · B 黑市声望 · F6 切换天气 · F9 总账核查";
+
+        // V2: City alert, dynamic black-market tax, garage heist 4-stage progress & weather
+        public CityAlertLevel CityAlertLevel = CityAlertLevel.Low;
+        public string CityAlertDisplayName = "低警戒";
+        public double BlackMarketFeeSurcharge;
+        public double EffectiveBlackMarketFeeRate = 0.15;
+        public int RoadblockCount;
+
+        public bool IsGarageHeistActive;
+        public GarageHeistStage GarageHeistStage = GarageHeistStage.None;
+
+        public WeatherMode CurrentWeatherMode = WeatherMode.ClearDusk;
+        public string WeatherDisplayName = "晴朗黄昏";
     }
 }

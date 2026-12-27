@@ -4,7 +4,10 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using NeonDistrict.Core.Contracts;
+using NeonDistrict.Core.Economy;
 using NeonDistrict.Core.Models;
+using NeonDistrict.Core.Vehicles;
 
 namespace NeonDistrict.Core.Persistence
 {
@@ -31,13 +34,67 @@ namespace NeonDistrict.Core.Persistence
         }
     }
 
+    public sealed class WeatherLightingState
+    {
+        public WeatherMode Mode { get; set; }
+        public WeatherMode TargetMode { get; set; }
+        public bool IsTransitioning { get; set; }
+        public double RainNightBlend { get; set; }
+        public double TransitionProgress { get; set; }
+        public string PresetId { get; set; }
+        public string DisplayName { get; set; }
+
+        public WeatherLightingState()
+        {
+            Mode = WeatherMode.ClearDusk;
+            TargetMode = WeatherMode.ClearDusk;
+            IsTransitioning = false;
+            RainNightBlend = 0.0;
+            TransitionProgress = 1.0;
+            PresetId = "weather_clear_dusk";
+            DisplayName = "晴朗黄昏";
+        }
+
+        public static WeatherLightingState CreateDefault(WeatherMode mode = WeatherMode.ClearDusk)
+        {
+            bool isRainNight = mode == WeatherMode.NeonRainyNight;
+            return new WeatherLightingState
+            {
+                Mode = mode,
+                TargetMode = mode,
+                IsTransitioning = false,
+                RainNightBlend = isRainNight ? 1.0 : 0.0,
+                TransitionProgress = 1.0,
+                PresetId = isRainNight ? "weather_neon_rainy_night" : "weather_clear_dusk",
+                DisplayName = isRainNight ? "霓虹雨夜" : "晴朗黄昏"
+            };
+        }
+
+        public WeatherLightingState Clone()
+        {
+            return new WeatherLightingState
+            {
+                Mode = Mode,
+                TargetMode = TargetMode,
+                IsTransitioning = IsTransitioning,
+                RainNightBlend = RainNightBlend,
+                TransitionProgress = TransitionProgress,
+                PresetId = PresetId ?? string.Empty,
+                DisplayName = DisplayName ?? string.Empty
+            };
+        }
+    }
+
     public sealed class VehicleSaveState
     {
         public string VehicleId { get; set; }
         public VehicleState State { get; set; }
         public int Durability { get; set; }
+        public int MaxDurability { get; set; }
+        public double NitroCapacity { get; set; }
         public long PurchasePrice { get; set; }
         public bool IsSpawnedInScene { get; set; }
+        public VehicleUpgradeAndInsuranceState Upgrades { get; set; }
     }
 
     public sealed class FactionSaveState
@@ -51,6 +108,7 @@ namespace NeonDistrict.Core.Persistence
         public string RunId { get; set; }
         public string ContractId { get; set; }
         public ContractStage Stage { get; set; }
+        public GarageHeistStage GarageHeistStage { get; set; }
         public ContractApproach Approach { get; set; }
         public AccountType DepositAccount { get; set; }
         public long LockedDeposit { get; set; }
@@ -76,6 +134,9 @@ namespace NeonDistrict.Core.Persistence
         public ContractSaveState ActiveContract { get; set; }
         public List<ContractSaveState> ContractHistory { get; set; }
         public List<DomainEvent> Events { get; set; }
+        public CityAlertState CityAlert { get; set; }
+        public List<VehicleUpgradeAndInsuranceState> VehicleUpgrades { get; set; }
+        public WeatherLightingState WeatherState { get; set; }
 
         public GameSaveSnapshot()
         {
@@ -88,6 +149,26 @@ namespace NeonDistrict.Core.Persistence
             Factions = new List<FactionSaveState>();
             ContractHistory = new List<ContractSaveState>();
             Events = new List<DomainEvent>();
+            CityAlert = CreateDefaultCityAlertState();
+            VehicleUpgrades = new List<VehicleUpgradeAndInsuranceState>();
+            WeatherState = WeatherLightingState.CreateDefault(WeatherMode.ClearDusk);
+        }
+
+        internal static CityAlertState CreateDefaultCityAlertState()
+        {
+            return new CityAlertState
+            {
+                Level = CityAlertLevel.Low,
+                DisplayName = "低警戒",
+                RecentCrimeScore = 0,
+                PeakWantedLevel = 0,
+                RecentCrimeCount = 0,
+                DecayAccumulatorSeconds = 0.0,
+                BlackMarketFeeSurcharge = 0.0,
+                RoadblockCount = 0,
+                PatrolDensityMultiplier = 1.0,
+                RestrictedItemIds = new List<string>()
+            };
         }
     }
 
@@ -183,11 +264,36 @@ namespace NeonDistrict.Core.Persistence
             return CanonicalJson.Serialize(root);
         }
 
+        public static string CreateLegacyV1Schema2Json(int slotIndex, GameSaveSnapshot snapshot, string savedAtUtc = null)
+        {
+            if (snapshot == null) throw new ArgumentNullException("snapshot");
+
+            string timestamp = string.IsNullOrEmpty(savedAtUtc)
+                ? (string.IsNullOrEmpty(snapshot.SavedAtUtc) ? DateTime.UtcNow.ToString("O") : snapshot.SavedAtUtc)
+                : savedAtUtc;
+
+            Dictionary<string, object> payloadMap = SnapshotToMap(snapshot);
+            payloadMap.Remove("cityAlert");
+            payloadMap.Remove("vehicleUpgrades");
+            payloadMap.Remove("weatherState");
+
+            string hash = ComputeEnvelopeHash(2, slotIndex, payloadMap);
+            var root = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "schemaVersion", 2 },
+                { "slotIndex", slotIndex },
+                { "savedAtUtc", timestamp },
+                { "sha256", hash },
+                { "payload", payloadMap }
+            };
+            return CanonicalJson.Serialize(root);
+        }
+
         public static SaveEnvelopeParseResult TryParseAndVerify(string json, int? expectedSlotIndex = null)
         {
             if (string.IsNullOrWhiteSpace(json))
             {
-                return Fail("Save file is empty.");
+                return Fail("存档内容为空，拒绝加载。");
             }
 
             Dictionary<string, object> root;
@@ -197,12 +303,12 @@ namespace NeonDistrict.Core.Persistence
                 root = parsed as Dictionary<string, object>;
                 if (root == null)
                 {
-                    return Fail("Save root must be a JSON object.");
+                    return Fail("存档根节点必须为 JSON 对象，拒绝加载。");
                 }
             }
             catch (Exception ex)
             {
-                return Fail("Malformed save JSON: " + ex.Message);
+                return Fail("存档 JSON 格式损坏，无法解析: " + ex.Message);
             }
 
             int schemaVersion;
@@ -213,46 +319,51 @@ namespace NeonDistrict.Core.Persistence
 
             if (!TryGetInt(root, "schemaVersion", out schemaVersion))
             {
-                return Fail("Missing or invalid schemaVersion.");
+                return Fail("存档缺少有效的 schemaVersion 版本字段，拒绝加载。");
             }
             if (schemaVersion < MinSupportedSchemaVersion || schemaVersion > CurrentSchemaVersion)
             {
-                return Fail("Unsupported save schemaVersion: " + schemaVersion);
+                return Fail("不支持的存档版本 schemaVersion: " + schemaVersion);
             }
             if (!TryGetInt(root, "slotIndex", out slotIndex))
             {
-                return Fail("Missing or invalid slotIndex.");
+                return Fail("存档缺少有效的 slotIndex 槽位字段，拒绝加载。");
             }
             if (expectedSlotIndex.HasValue && slotIndex != expectedSlotIndex.Value)
             {
-                return Fail(string.Format("Save slotIndex mismatch: expected {0}, got {1}.", expectedSlotIndex.Value, slotIndex));
+                return Fail(string.Format("存档槽位不匹配：期望槽位 {0}，实际为 {1}。", expectedSlotIndex.Value, slotIndex));
             }
 
             savedAtUtc = GetString(root, "savedAtUtc", string.Empty);
             storedSha256 = GetString(root, "sha256", string.Empty);
             if (string.IsNullOrWhiteSpace(storedSha256))
             {
-                return Fail("Missing SHA-256 integrity digest.");
+                storedSha256 = GetString(root, "integrityDigest", string.Empty);
+            }
+            if (string.IsNullOrWhiteSpace(storedSha256))
+            {
+                return Fail("存档缺少 SHA-256 完整性校验摘要，疑似损坏或被篡改，拒绝加载。");
             }
 
             object rawPayload;
             if (!root.TryGetValue("payload", out rawPayload) || !(rawPayload is Dictionary<string, object>))
             {
-                return Fail("Missing or invalid payload object.");
+                return Fail("存档缺少有效的 payload 数据体，拒绝加载。");
             }
             payloadObj = (Dictionary<string, object>)rawPayload;
 
             string computedHash = ComputeEnvelopeHash(schemaVersion, slotIndex, payloadObj);
             if (!string.Equals(storedSha256, computedHash, StringComparison.OrdinalIgnoreCase))
             {
-                return Fail("SHA-256 integrity verification failed (possible tampering or corruption).");
+                return Fail("存档 SHA-256 完整性校验失败，检测到存档被篡改或损坏，已拦截拒绝加载。");
             }
 
             int migratedFrom = 0;
             Dictionary<string, object> workingPayload = payloadObj;
-            if (schemaVersion < CurrentSchemaVersion)
+            bool missingV2Fields = IsMissingV2Fields(payloadObj);
+            if (schemaVersion < CurrentSchemaVersion || missingV2Fields)
             {
-                migratedFrom = schemaVersion;
+                migratedFrom = schemaVersion < CurrentSchemaVersion ? schemaVersion : 1;
                 workingPayload = MigratePayloadToCurrent(payloadObj, schemaVersion);
             }
 
@@ -260,15 +371,16 @@ namespace NeonDistrict.Core.Persistence
             string snapshotError;
             if (!TryMapToSnapshot(workingPayload, slotIndex, savedAtUtc, out snapshot, out snapshotError))
             {
-                return Fail("Invalid save payload: " + snapshotError);
+                return Fail("存档数据结构非法，拒绝加载: " + snapshotError);
             }
 
+            bool upgraded = migratedFrom > 0;
             var envelope = new SaveSlotEnvelope
             {
                 SchemaVersion = CurrentSchemaVersion,
                 SlotIndex = slotIndex,
                 SavedAtUtc = savedAtUtc,
-                Sha256 = schemaVersion == CurrentSchemaVersion
+                Sha256 = !upgraded
                     ? computedHash
                     : ComputeEnvelopeHash(CurrentSchemaVersion, slotIndex, SnapshotToMap(snapshot)),
                 Payload = snapshot
@@ -306,6 +418,17 @@ namespace NeonDistrict.Core.Persistence
                 }
                 return sb.ToString();
             }
+        }
+
+        private static bool IsMissingV2Fields(Dictionary<string, object> payloadObj)
+        {
+            if (payloadObj == null)
+            {
+                return true;
+            }
+            return !payloadObj.ContainsKey("cityAlert")
+                || !payloadObj.ContainsKey("vehicleUpgrades")
+                || !payloadObj.ContainsKey("weatherState");
         }
 
         private static Dictionary<string, object> MigratePayloadToCurrent(Dictionary<string, object> v1Payload, int fromVersion)
@@ -383,6 +506,33 @@ namespace NeonDistrict.Core.Persistence
                     migrated["events"] = new List<object>();
                 }
             }
+
+            if (!migrated.ContainsKey("cityAlert") || migrated["cityAlert"] == null)
+            {
+                migrated["cityAlert"] = CityAlertToMap(GameSaveSnapshot.CreateDefaultCityAlertState());
+            }
+
+            if (!migrated.ContainsKey("vehicleUpgrades") || migrated["vehicleUpgrades"] == null)
+            {
+                var defaultUpgrades = new List<object>();
+                List<object> vehiclesList = GetList(migrated, "vehicles");
+                if (vehiclesList != null)
+                {
+                    for (int i = 0; i < vehiclesList.Count; i++)
+                    {
+                        var vm = vehiclesList[i] as Dictionary<string, object>;
+                        string vid = vm != null ? GetString(vm, "vehicleId", string.Empty) : string.Empty;
+                        defaultUpgrades.Add(VehicleUpgradeToMap(new VehicleUpgradeAndInsuranceState(), vid));
+                    }
+                }
+                migrated["vehicleUpgrades"] = defaultUpgrades;
+            }
+
+            if (!migrated.ContainsKey("weatherState") || migrated["weatherState"] == null)
+            {
+                migrated["weatherState"] = WeatherStateToMap(WeatherLightingState.CreateDefault(WeatherMode.ClearDusk));
+            }
+
             return migrated;
         }
 
@@ -409,19 +559,53 @@ namespace NeonDistrict.Core.Persistence
             }
 
             var vehiclesList = new List<object>();
+            var vehicleUpgradesList = new List<object>();
             if (s.Vehicles != null)
             {
                 for (int i = 0; i < s.Vehicles.Count; i++)
                 {
                     VehicleSaveState v = s.Vehicles[i];
-                    vehiclesList.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    var vMap = new Dictionary<string, object>(StringComparer.Ordinal)
                     {
                         { "vehicleId", v.VehicleId ?? string.Empty },
                         { "state", v.State.ToString() },
                         { "durability", v.Durability },
                         { "purchasePrice", v.PurchasePrice },
                         { "isSpawnedInScene", v.IsSpawnedInScene }
-                    });
+                    };
+                    if (v.MaxDurability > 0)
+                    {
+                        vMap["maxDurability"] = v.MaxDurability;
+                    }
+                    if (v.NitroCapacity > 0.0)
+                    {
+                        vMap["nitroCapacity"] = v.NitroCapacity;
+                    }
+                    vehiclesList.Add(vMap);
+
+                    VehicleUpgradeAndInsuranceState upState = null;
+                    if (s.VehicleUpgrades != null && i < s.VehicleUpgrades.Count && s.VehicleUpgrades[i] != null)
+                    {
+                        upState = s.VehicleUpgrades[i];
+                    }
+                    else if (v.Upgrades != null)
+                    {
+                        upState = v.Upgrades;
+                    }
+                    else
+                    {
+                        upState = new VehicleUpgradeAndInsuranceState();
+                    }
+                    vehicleUpgradesList.Add(VehicleUpgradeToMap(upState, v.VehicleId ?? string.Empty));
+                }
+            }
+            if (s.VehicleUpgrades != null && s.VehicleUpgrades.Count > vehicleUpgradesList.Count)
+            {
+                for (int i = vehicleUpgradesList.Count; i < s.VehicleUpgrades.Count; i++)
+                {
+                    vehicleUpgradesList.Add(VehicleUpgradeToMap(
+                        s.VehicleUpgrades[i] ?? new VehicleUpgradeAndInsuranceState(),
+                        string.Empty));
                 }
             }
 
@@ -495,7 +679,66 @@ namespace NeonDistrict.Core.Persistence
                 { "factions", factionsList },
                 { "activeContract", s.ActiveContract != null ? ContractToMap(s.ActiveContract) : null },
                 { "contractHistory", historyList },
-                { "events", eventsList }
+                { "events", eventsList },
+                { "cityAlert", CityAlertToMap(s.CityAlert ?? GameSaveSnapshot.CreateDefaultCityAlertState()) },
+                { "vehicleUpgrades", vehicleUpgradesList },
+                { "weatherState", WeatherStateToMap(s.WeatherState ?? WeatherLightingState.CreateDefault(WeatherMode.ClearDusk)) }
+            };
+        }
+
+        private static Dictionary<string, object> CityAlertToMap(CityAlertState alert)
+        {
+            var restricted = new List<object>();
+            if (alert.RestrictedItemIds != null)
+            {
+                for (int i = 0; i < alert.RestrictedItemIds.Count; i++)
+                {
+                    restricted.Add(alert.RestrictedItemIds[i] ?? string.Empty);
+                }
+            }
+
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "level", alert.Level.ToString() },
+                { "displayName", alert.DisplayName ?? string.Empty },
+                { "recentCrimeScore", alert.RecentCrimeScore },
+                { "peakWantedLevel", alert.PeakWantedLevel },
+                { "recentCrimeCount", alert.RecentCrimeCount },
+                { "decayAccumulatorSeconds", alert.DecayAccumulatorSeconds },
+                { "blackMarketFeeSurcharge", alert.BlackMarketFeeSurcharge },
+                { "roadblockCount", alert.RoadblockCount },
+                { "patrolDensityMultiplier", alert.PatrolDensityMultiplier },
+                { "restrictedItemIds", restricted }
+            };
+        }
+
+        private static Dictionary<string, object> VehicleUpgradeToMap(VehicleUpgradeAndInsuranceState up, string vehicleId)
+        {
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "vehicleId", vehicleId ?? string.Empty },
+                { "hasArmorReinforcement", up.HasArmorReinforcement },
+                { "hasNitroExpansion", up.HasNitroExpansion },
+                { "hasVehicleInsurance", up.HasVehicleInsurance },
+                { "armorUpgradeLevel", up.ArmorUpgradeLevel },
+                { "nitroUpgradeLevel", up.NitroUpgradeLevel },
+                { "insuranceClaimsUsed", up.InsuranceClaimsUsed },
+                { "totalInsuranceSaved", up.TotalInsuranceSaved },
+                { "bonusNitroCapacity", up.BonusNitroCapacity }
+            };
+        }
+
+        private static Dictionary<string, object> WeatherStateToMap(WeatherLightingState weather)
+        {
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "mode", weather.Mode.ToString() },
+                { "targetMode", weather.TargetMode.ToString() },
+                { "isTransitioning", weather.IsTransitioning },
+                { "rainNightBlend", weather.RainNightBlend },
+                { "transitionProgress", weather.TransitionProgress },
+                { "presetId", weather.PresetId ?? string.Empty },
+                { "displayName", weather.DisplayName ?? string.Empty }
             };
         }
 
@@ -506,6 +749,7 @@ namespace NeonDistrict.Core.Persistence
                 { "runId", c.RunId ?? string.Empty },
                 { "contractId", c.ContractId ?? string.Empty },
                 { "stage", c.Stage.ToString() },
+                { "garageHeistStage", c.GarageHeistStage.ToString() },
                 { "approach", c.Approach.ToString() },
                 { "depositAccount", c.DepositAccount.ToString() },
                 { "lockedDeposit", c.LockedDeposit },
@@ -648,6 +892,8 @@ namespace NeonDistrict.Core.Persistence
                             VehicleId = GetString(vm, "vehicleId", string.Empty),
                             State = parsedState,
                             Durability = GetInt(vm, "durability", 100),
+                            MaxDurability = GetInt(vm, "maxDurability", 0),
+                            NitroCapacity = GetDouble(vm, "nitroCapacity", 0.0),
                             PurchasePrice = GetLong(vm, "purchasePrice", 0),
                             IsSpawnedInScene = GetBool(vm, "isSpawnedInScene", parsedState == VehicleState.StreetInUse)
                         });
@@ -703,6 +949,10 @@ namespace NeonDistrict.Core.Persistence
                     }
                 }
 
+                CityAlertState cityAlert = MapToCityAlert(GetObject(map, "cityAlert"));
+                List<VehicleUpgradeAndInsuranceState> vehicleUpgrades = MapToVehicleUpgrades(GetList(map, "vehicleUpgrades"), vehicles);
+                WeatherLightingState weatherState = MapToWeatherState(GetObject(map, "weatherState"));
+
                 snapshot = new GameSaveSnapshot
                 {
                     SlotIndex = slotIndex,
@@ -715,7 +965,10 @@ namespace NeonDistrict.Core.Persistence
                     Factions = factions,
                     ActiveContract = activeContract,
                     ContractHistory = history,
-                    Events = events
+                    Events = events,
+                    CityAlert = cityAlert,
+                    VehicleUpgrades = vehicleUpgrades,
+                    WeatherState = weatherState
                 };
                 return true;
             }
@@ -733,6 +986,12 @@ namespace NeonDistrict.Core.Persistence
             {
                 throw new FormatException("Invalid contract stage.");
             }
+            GarageHeistStage garageHeistStage = GarageHeistStage.None;
+            string ghStr = GetString(cm, "garageHeistStage", string.Empty);
+            if (!string.IsNullOrEmpty(ghStr))
+            {
+                Enum.TryParse(ghStr, true, out garageHeistStage);
+            }
             ContractApproach approach;
             if (!Enum.TryParse(GetString(cm, "approach", "None"), true, out approach))
             {
@@ -749,6 +1008,7 @@ namespace NeonDistrict.Core.Persistence
                 RunId = GetString(cm, "runId", string.Empty),
                 ContractId = GetString(cm, "contractId", string.Empty),
                 Stage = stage,
+                GarageHeistStage = garageHeistStage,
                 Approach = approach,
                 DepositAccount = depositAccount,
                 LockedDeposit = GetLong(cm, "lockedDeposit", 0),
@@ -818,6 +1078,167 @@ namespace NeonDistrict.Core.Persistence
                 ChannelId = GetString(em, "channelId", string.Empty),
                 Reason = GetString(em, "reason", string.Empty),
                 Metadata = meta
+            };
+        }
+
+        private static CityAlertState MapToCityAlert(Dictionary<string, object> am)
+        {
+            if (am == null)
+            {
+                return GameSaveSnapshot.CreateDefaultCityAlertState();
+            }
+
+            CityAlertLevel level;
+            if (!Enum.TryParse(GetString(am, "level", "Low"), true, out level))
+            {
+                throw new FormatException("Invalid CityAlertLevel in save.");
+            }
+
+            int crimeScore = GetInt(am, "recentCrimeScore", 0);
+            int peakWanted = GetInt(am, "peakWantedLevel", 0);
+            int crimeCount = GetInt(am, "recentCrimeCount", 0);
+            if (crimeScore < 0 || peakWanted < 0 || crimeCount < 0)
+            {
+                throw new FormatException("CityAlert counters cannot be negative.");
+            }
+
+            var restricted = new List<string>();
+            List<object> rawRestricted = GetList(am, "restrictedItemIds");
+            if (rawRestricted != null)
+            {
+                for (int i = 0; i < rawRestricted.Count; i++)
+                {
+                    if (rawRestricted[i] != null)
+                    {
+                        string id = Convert.ToString(rawRestricted[i], CultureInfo.InvariantCulture);
+                        if (!string.IsNullOrWhiteSpace(id))
+                        {
+                            restricted.Add(id);
+                        }
+                    }
+                }
+            }
+
+            return new CityAlertState
+            {
+                Level = level,
+                DisplayName = GetString(am, "displayName", level == CityAlertLevel.Low ? "低警戒" : level.ToString()),
+                RecentCrimeScore = crimeScore,
+                PeakWantedLevel = peakWanted,
+                RecentCrimeCount = crimeCount,
+                DecayAccumulatorSeconds = Math.Max(0.0, GetDouble(am, "decayAccumulatorSeconds", 0.0)),
+                BlackMarketFeeSurcharge = Math.Max(0.0, GetDouble(am, "blackMarketFeeSurcharge", 0.0)),
+                RoadblockCount = Math.Max(0, GetInt(am, "roadblockCount", 0)),
+                PatrolDensityMultiplier = Math.Max(0.0, GetDouble(am, "patrolDensityMultiplier", 1.0)),
+                RestrictedItemIds = restricted
+            };
+        }
+
+        private static List<VehicleUpgradeAndInsuranceState> MapToVehicleUpgrades(
+            List<object> rawList,
+            List<VehicleSaveState> vehicles)
+        {
+            var result = new List<VehicleUpgradeAndInsuranceState>();
+            var byVehicleId = new Dictionary<string, VehicleUpgradeAndInsuranceState>(StringComparer.Ordinal);
+
+            if (rawList != null)
+            {
+                for (int i = 0; i < rawList.Count; i++)
+                {
+                    var um = rawList[i] as Dictionary<string, object>;
+                    if (um == null)
+                    {
+                        result.Add(new VehicleUpgradeAndInsuranceState());
+                        continue;
+                    }
+
+                    int claimsUsed = GetInt(um, "insuranceClaimsUsed", 0);
+                    long totalSaved = GetLong(um, "totalInsuranceSaved", 0);
+                    double bonusNitro = GetDouble(um, "bonusNitroCapacity", 0.0);
+                    if (claimsUsed < 0 || totalSaved < 0 || bonusNitro < 0.0)
+                    {
+                        throw new FormatException("Vehicle upgrade/insurance values cannot be negative.");
+                    }
+
+                    var state = new VehicleUpgradeAndInsuranceState
+                    {
+                        HasArmorReinforcement = GetBool(um, "hasArmorReinforcement", false),
+                        HasNitroExpansion = GetBool(um, "hasNitroExpansion", false),
+                        HasVehicleInsurance = GetBool(um, "hasVehicleInsurance", false),
+                        ArmorUpgradeLevel = Math.Max(0, GetInt(um, "armorUpgradeLevel", 0)),
+                        NitroUpgradeLevel = Math.Max(0, GetInt(um, "nitroUpgradeLevel", 0)),
+                        InsuranceClaimsUsed = claimsUsed,
+                        TotalInsuranceSaved = totalSaved,
+                        BonusNitroCapacity = bonusNitro
+                    };
+                    result.Add(state);
+
+                    string vid = GetString(um, "vehicleId", string.Empty);
+                    if (!string.IsNullOrEmpty(vid))
+                    {
+                        byVehicleId[vid] = state;
+                    }
+                }
+            }
+
+            if (vehicles != null && vehicles.Count > 0)
+            {
+                var aligned = new List<VehicleUpgradeAndInsuranceState>(vehicles.Count);
+                for (int i = 0; i < vehicles.Count; i++)
+                {
+                    VehicleSaveState v = vehicles[i];
+                    VehicleUpgradeAndInsuranceState matched = null;
+                    if (!string.IsNullOrEmpty(v.VehicleId) && byVehicleId.TryGetValue(v.VehicleId, out matched))
+                    {
+                        v.Upgrades = matched.Clone();
+                        aligned.Add(matched.Clone());
+                    }
+                    else if (i < result.Count)
+                    {
+                        v.Upgrades = result[i].Clone();
+                        aligned.Add(result[i].Clone());
+                    }
+                    else
+                    {
+                        var empty = new VehicleUpgradeAndInsuranceState();
+                        v.Upgrades = empty.Clone();
+                        aligned.Add(empty);
+                    }
+                }
+                return aligned;
+            }
+
+            return result;
+        }
+
+        private static WeatherLightingState MapToWeatherState(Dictionary<string, object> wm)
+        {
+            if (wm == null)
+            {
+                return WeatherLightingState.CreateDefault(WeatherMode.ClearDusk);
+            }
+
+            WeatherMode mode;
+            if (!Enum.TryParse(GetString(wm, "mode", "ClearDusk"), true, out mode))
+            {
+                throw new FormatException("Invalid WeatherMode in save.");
+            }
+            WeatherMode targetMode;
+            if (!Enum.TryParse(GetString(wm, "targetMode", mode.ToString()), true, out targetMode))
+            {
+                targetMode = mode;
+            }
+
+            WeatherLightingState defaults = WeatherLightingState.CreateDefault(mode);
+            return new WeatherLightingState
+            {
+                Mode = mode,
+                TargetMode = targetMode,
+                IsTransitioning = GetBool(wm, "isTransitioning", false),
+                RainNightBlend = GetDouble(wm, "rainNightBlend", defaults.RainNightBlend),
+                TransitionProgress = GetDouble(wm, "transitionProgress", 1.0),
+                PresetId = GetString(wm, "presetId", defaults.PresetId),
+                DisplayName = GetString(wm, "displayName", defaults.DisplayName)
             };
         }
 

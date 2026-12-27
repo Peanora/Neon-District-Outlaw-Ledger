@@ -22,11 +22,18 @@ namespace NeonDistrict.Editor
         {
             string resolvedOutput = NormalizeOutputExePath(outputExePath);
 
-            // 1. Refresh RealisticAssetCatalog asset before building
+            // 1. Refresh RealisticAssetCatalog asset and verify non-hollow V2 assets/templates before building
             var catalog = RealisticAssetCatalogBaker.BakeCatalog();
-            if (catalog == null)
+            bool isHollow = RealisticAssetCatalogBaker.IsCatalogFileHollowShell(RealisticAssetPaths.CatalogAssetPath);
+            if (catalog == null ||
+                isHollow ||
+                !catalog.IsPopulated ||
+                !catalog.HasCoreAnimationClips ||
+                !catalog.HasAllAnimationClips ||
+                !catalog.HasCompleteBakedTemplates)
             {
-                throw new InvalidOperationException("[NeonDistrictBuildTool] Failed to bake RealisticAssetCatalog.asset.");
+                throw new InvalidOperationException(
+                    $"[NeonDistrictBuildTool] RealisticAssetCatalog.asset verification failed: null={catalog == null}, hollow={isHollow}, populated={catalog?.IsPopulated ?? false}, allClips={catalog?.HasAllAnimationClips ?? false}, templates={catalog?.HasCompleteBakedTemplates ?? false}.");
             }
 
             // 2. Ensure entry scene exists (without touching EditorBuildSettings or ProjectSettings/*)

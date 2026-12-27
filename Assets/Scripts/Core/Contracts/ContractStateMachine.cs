@@ -24,6 +24,18 @@ namespace NeonDistrict.Core.Contracts
         public const string InvalidIdempotencyKey = "INVALID_IDEMPOTENCY_KEY";
     }
 
+    public enum GarageHeistStage
+    {
+        None = 0,
+        PowerSabotage = 1,
+        BreachRollerDoor = 2,
+        BreakoutRoadblock = 3,
+        SafehouseDelivery = 4,
+        Completed = 5,
+        Failed = 6,
+        Aborted = 7
+    }
+
     public sealed class ActiveContractState
     {
         public string RunId { get; internal set; }
@@ -32,6 +44,7 @@ namespace NeonDistrict.Core.Contracts
         public string FactionId { get; internal set; }
         public string RivalFactionId { get; internal set; }
         public ContractStage Stage { get; internal set; }
+        public GarageHeistStage GarageHeistStage { get; internal set; }
         public ContractApproach Approach { get; internal set; }
         public AccountType DepositAccount { get; internal set; }
         public long LockedDeposit { get; internal set; }
@@ -53,6 +66,7 @@ namespace NeonDistrict.Core.Contracts
                 FactionId = FactionId,
                 RivalFactionId = RivalFactionId,
                 Stage = Stage,
+                GarageHeistStage = GarageHeistStage,
                 Approach = Approach,
                 DepositAccount = DepositAccount,
                 LockedDeposit = LockedDeposit,
@@ -110,12 +124,16 @@ namespace NeonDistrict.Core.Contracts
 
     public sealed class ContractStateMachine
     {
+        public const string GarageHeistContractId = "contract_garage_heist";
+
         private static readonly Dictionary<string, string> ContractAliases =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 { "EncryptedConvoy", "contract_convoy_heist" },
                 { "IndustrialStronghold", "contract_dock_infiltration" },
-                { "HighWantedBreakout", "contract_alley_intercept" }
+                { "HighWantedBreakout", "contract_alley_intercept" },
+                { "BlackMarketGarageHeist", GarageHeistContractId },
+                { "GarageHeist", GarageHeistContractId }
             };
 
         private readonly ExternalConfigCatalog _catalog;
@@ -183,6 +201,23 @@ namespace NeonDistrict.Core.Contracts
                     return to == ContractStage.Settlement || to == ContractStage.Aborted || to == ContractStage.Failed;
                 case ContractStage.Settlement:
                     return to == ContractStage.Completed || to == ContractStage.Aborted || to == ContractStage.Failed;
+                default:
+                    return false;
+            }
+        }
+
+        public static bool IsLegalGarageHeistTransition(GarageHeistStage from, GarageHeistStage to)
+        {
+            switch (from)
+            {
+                case GarageHeistStage.PowerSabotage:
+                    return to == GarageHeistStage.BreachRollerDoor || to == GarageHeistStage.Aborted || to == GarageHeistStage.Failed;
+                case GarageHeistStage.BreachRollerDoor:
+                    return to == GarageHeistStage.BreakoutRoadblock || to == GarageHeistStage.Aborted || to == GarageHeistStage.Failed;
+                case GarageHeistStage.BreakoutRoadblock:
+                    return to == GarageHeistStage.SafehouseDelivery || to == GarageHeistStage.Aborted || to == GarageHeistStage.Failed;
+                case GarageHeistStage.SafehouseDelivery:
+                    return to == GarageHeistStage.Completed || to == GarageHeistStage.Aborted || to == GarageHeistStage.Failed;
                 default:
                     return false;
             }
@@ -275,6 +310,7 @@ namespace NeonDistrict.Core.Contracts
                 FactionId = cfg.FactionId,
                 RivalFactionId = cfg.RivalFactionId,
                 Stage = ContractStage.Preparation,
+                GarageHeistStage = IsGarageHeist(cfg.Id) ? GarageHeistStage.PowerSabotage : GarageHeistStage.None,
                 Approach = ContractApproach.None,
                 DepositAccount = depositAccount,
                 LockedDeposit = cfg.DepositAmount,
@@ -350,8 +386,98 @@ namespace NeonDistrict.Core.Contracts
 
             ContractStage prev = _activeContract.Stage;
             _activeContract.Stage = nextStage;
+            SyncGarageHeistStage(_activeContract);
             LogStageEvent(_activeContract, prev, nextStage, string.Empty, reason);
             return ContractOperationResult.Success(_activeContract);
+        }
+
+        public ContractOperationResult AdvanceGarageHeistStage(GarageHeistStage nextStage, string idempotencyKey)
+        {
+            ContractOperationResult replay;
+            if (!TryCheckIdempotency(idempotencyKey, out replay))
+            {
+                return replay;
+            }
+
+            ContractOperationResult activeCheck = ValidateActiveContract(GarageHeistContractId);
+            if (activeCheck != null)
+            {
+                return activeCheck;
+            }
+
+            if (nextStage == GarageHeistStage.None || nextStage == GarageHeistStage.Aborted || nextStage == GarageHeistStage.Failed)
+            {
+                return ContractOperationResult.Failure(
+                    ContractErrors.InvalidStageTransition,
+                    "Use AbortOrFailContract or FailContractVehicleDestroyed for abort/fail transitions.");
+            }
+
+            GarageHeistStage currentGarageStage = _activeContract.GarageHeistStage != GarageHeistStage.None
+                ? _activeContract.GarageHeistStage
+                : MapToGarageHeistStage(_activeContract.Stage);
+            _activeContract.GarageHeistStage = currentGarageStage;
+
+            if (!IsLegalGarageHeistTransition(currentGarageStage, nextStage))
+            {
+                return ContractOperationResult.Failure(
+                    ContractErrors.InvalidStageTransition,
+                    "Illegal garage heist transition from " + currentGarageStage + " to " + nextStage + ".");
+            }
+
+            if (nextStage == GarageHeistStage.Completed)
+            {
+                return SettleSuccess(GarageHeistContractId, idempotencyKey);
+            }
+
+            ContractStage prevStage = _activeContract.Stage;
+            ContractStage mappedStage = MapFromGarageHeistStage(nextStage);
+            _activeContract.Stage = mappedStage;
+            _activeContract.GarageHeistStage = nextStage;
+            LogStageEvent(_activeContract, prevStage, mappedStage, idempotencyKey, "GarageHeist:" + nextStage);
+
+            var result = ContractOperationResult.Success(_activeContract);
+            _idempotentOps[idempotencyKey] = result;
+            return result;
+        }
+
+        public ContractOperationResult FailContractVehicleDestroyed(string targetVehicleId, string idempotencyKey)
+        {
+            ContractOperationResult replay;
+            if (!TryCheckIdempotency(idempotencyKey, out replay))
+            {
+                return replay;
+            }
+
+            if (_activeContract == null)
+            {
+                return ContractOperationResult.Failure(ContractErrors.NoActiveContract, "No active contract.");
+            }
+
+            string contractId = _activeContract.ContractId;
+            if (!string.IsNullOrWhiteSpace(targetVehicleId))
+            {
+                if (string.IsNullOrEmpty(_activeContract.InvolvedVehicleId))
+                {
+                    _activeContract.InvolvedVehicleId = targetVehicleId;
+                }
+                else if (!string.Equals(_activeContract.InvolvedVehicleId, targetVehicleId, StringComparison.Ordinal)
+                    && _vehicleRegistry != null
+                    && _vehicleRegistry.IsOwned(targetVehicleId))
+                {
+                    _vehicleRegistry.MarkDamaged(targetVehicleId, "Contract target vehicle destroyed: " + contractId);
+                }
+            }
+
+            string reason = string.IsNullOrWhiteSpace(targetVehicleId)
+                ? "Target vehicle destroyed"
+                : "Target vehicle destroyed: " + targetVehicleId;
+
+            return AbortOrFailContract(
+                contractId,
+                reason,
+                idempotencyKey,
+                false,
+                VehicleState.DamagedNeedsRepair);
         }
 
         public ContractOperationResult SettleSuccess(string contractId, string idempotencyKey)
@@ -449,6 +575,7 @@ namespace NeonDistrict.Core.Contracts
             ContractStage prev = _activeContract.Stage;
             _activeContract.RewardClaimed = true;
             _activeContract.Stage = ContractStage.Completed;
+            SyncGarageHeistStage(_activeContract);
             LogStageEvent(_activeContract, prev, ContractStage.Completed, idempotencyKey, "SettleSuccess");
 
             ActiveContractState finalized = _activeContract;
@@ -555,6 +682,7 @@ namespace NeonDistrict.Core.Contracts
 
             ContractStage prev = _activeContract.Stage;
             _activeContract.Stage = targetStage;
+            SyncGarageHeistStage(_activeContract);
             LogStageEvent(_activeContract, prev, targetStage, idempotencyKey, reason);
 
             ActiveContractState finalized = _activeContract;
@@ -623,6 +751,10 @@ namespace NeonDistrict.Core.Contracts
                 { "toStage", toStage.ToString() },
                 { "approach", state.Approach.ToString() }
             };
+            if (state.GarageHeistStage != GarageHeistStage.None)
+            {
+                meta["garageHeistStage"] = state.GarageHeistStage.ToString();
+            }
             _eventLog.Append(
                 DomainEventType.ContractStageChanged,
                 state.ContractId,
@@ -636,6 +768,49 @@ namespace NeonDistrict.Core.Contracts
                 string.Empty,
                 reason ?? string.Empty,
                 meta);
+        }
+
+        private static bool IsGarageHeist(string contractId)
+        {
+            return string.Equals(contractId, GarageHeistContractId, StringComparison.Ordinal);
+        }
+
+        private static void SyncGarageHeistStage(ActiveContractState state)
+        {
+            if (state != null && IsGarageHeist(state.ContractId))
+            {
+                state.GarageHeistStage = MapToGarageHeistStage(state.Stage);
+            }
+        }
+
+        private static GarageHeistStage MapToGarageHeistStage(ContractStage stage)
+        {
+            switch (stage)
+            {
+                case ContractStage.Preparation: return GarageHeistStage.PowerSabotage;
+                case ContractStage.Execution: return GarageHeistStage.BreachRollerDoor;
+                case ContractStage.Escape: return GarageHeistStage.BreakoutRoadblock;
+                case ContractStage.Settlement: return GarageHeistStage.SafehouseDelivery;
+                case ContractStage.Completed: return GarageHeistStage.Completed;
+                case ContractStage.Failed: return GarageHeistStage.Failed;
+                case ContractStage.Aborted: return GarageHeistStage.Aborted;
+                default: return GarageHeistStage.None;
+            }
+        }
+
+        private static ContractStage MapFromGarageHeistStage(GarageHeistStage stage)
+        {
+            switch (stage)
+            {
+                case GarageHeistStage.PowerSabotage: return ContractStage.Preparation;
+                case GarageHeistStage.BreachRollerDoor: return ContractStage.Execution;
+                case GarageHeistStage.BreakoutRoadblock: return ContractStage.Escape;
+                case GarageHeistStage.SafehouseDelivery: return ContractStage.Settlement;
+                case GarageHeistStage.Completed: return ContractStage.Completed;
+                case GarageHeistStage.Failed: return ContractStage.Failed;
+                case GarageHeistStage.Aborted: return ContractStage.Aborted;
+                default: return ContractStage.Inactive;
+            }
         }
     }
 }

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using NeonDistrict.Core.Models;
 using NeonDistrict.UI.Core;
 using UnityEngine;
 using UnityEngine.UI;
@@ -25,6 +26,7 @@ namespace NeonDistrict.UI.Screens
         private Slider _volumeSlider;
         private Text _sensitivityValueText;
         private Text _volumeValueText;
+        private Text _weatherStatusText;
         private Text _statusText;
         private bool _built;
 
@@ -32,15 +34,20 @@ namespace NeonDistrict.UI.Screens
         public GameObject RootObject => gameObject;
         public bool IsVisible => gameObject.activeSelf;
         public UserSettingsData CurrentSettings => _settings;
+        public WeatherMode CurrentWeatherMode { get; private set; } = WeatherMode.ClearDusk;
 
         public Button ResumeButton { get; private set; }
         public Button ReturnToMainMenuButton { get; private set; }
+        public Button ClearDuskButton { get; private set; }
+        public Button NeonRainyNightButton { get; private set; }
+        public string DisplayedWeatherStatus => _weatherStatusText != null ? _weatherStatusText.text : string.Empty;
 
         public event Action OnResumeRequested;
         public event Action OnReturnToMainMenuRequested;
         public event Action<int> OnSaveSlotRequested;
         public event Action<int> OnLoadSlotRequested;
         public event Action<UserSettingsData> OnSettingsChanged;
+        public event Action<WeatherMode> OnWeatherModeRequested;
 
         public void Initialize(Transform parent, UserSettingsData initialSettings = null, IReadOnlyList<SaveSlotSummary> initialSlots = null)
         {
@@ -128,6 +135,24 @@ namespace NeonDistrict.UI.Screens
                 _qualityButtons.Add(btn);
             }
 
+            _weatherStatusText = ChineseUiStyleFactory.CreateText(
+                "WeatherModeStatus", settingsCol, "大气天气模式：当前【晴朗黄昏】  (实机按 F6 切换)", 14, ChineseUiStyleFactory.AccentAmber, TextAnchor.MiddleLeft, FontStyle.Bold);
+            _weatherStatusText.gameObject.AddComponent<LayoutElement>().minHeight = 22f;
+
+            var weatherBar = new GameObject("WeatherButtons", typeof(RectTransform), typeof(HorizontalLayoutGroup));
+            weatherBar.transform.SetParent(settingsCol, false);
+            weatherBar.AddComponent<LayoutElement>().minHeight = 38f;
+            var wLayout = weatherBar.GetComponent<HorizontalLayoutGroup>();
+            wLayout.spacing = 8f;
+            wLayout.childControlWidth = true;
+            wLayout.childControlHeight = true;
+            wLayout.childForceExpandWidth = true;
+
+            ClearDuskButton = ChineseUiStyleFactory.CreateButton(
+                "Btn_PauseWeather_ClearDusk", weatherBar.transform, "晴朗黄昏", () => SetWeatherMode(WeatherMode.ClearDusk, notify: true), ChineseUiStyleFactory.ButtonAccent, 15, 36f);
+            NeonRainyNightButton = ChineseUiStyleFactory.CreateButton(
+                "Btn_PauseWeather_NeonRainyNight", weatherBar.transform, "霓虹雨夜", () => SetWeatherMode(WeatherMode.NeonRainyNight, notify: true), ChineseUiStyleFactory.ButtonNormal, 15, 36f);
+
             // Right column: Manual Multi-slot Save / Load
             var saveCol = ChineseUiStyleFactory.CreatePanel("SaveLoadColumn", body.transform, ChineseUiStyleFactory.PanelCardBg, ChineseUiStyleFactory.BorderSubtle);
             ChineseUiStyleFactory.AddVerticalLayout(saveCol.gameObject, 16, 10f);
@@ -214,6 +239,42 @@ namespace NeonDistrict.UI.Screens
             if (_sensitivityValueText != null) _sensitivityValueText.text = $"{_settings.MouseSensitivity:F2}x";
             if (_volumeValueText != null) _volumeValueText.text = $"{Mathf.RoundToInt(_settings.MasterVolume * 100f)}%";
             RefreshQualityVisuals();
+            RefreshWeatherVisuals();
+        }
+
+        private void RefreshWeatherVisuals()
+        {
+            if (_weatherStatusText != null)
+            {
+                _weatherStatusText.text = $"大气天气模式：当前【{FormatWeatherMode(CurrentWeatherMode)}】  (实机按 F6 切换)";
+            }
+
+            if (ClearDuskButton != null)
+            {
+                var img = ClearDuskButton.GetComponent<Image>();
+                if (img != null)
+                {
+                    img.color = CurrentWeatherMode == WeatherMode.ClearDusk
+                        ? ChineseUiStyleFactory.ButtonAccent
+                        : ChineseUiStyleFactory.ButtonNormal;
+                }
+            }
+
+            if (NeonRainyNightButton != null)
+            {
+                var img = NeonRainyNightButton.GetComponent<Image>();
+                if (img != null)
+                {
+                    img.color = CurrentWeatherMode == WeatherMode.NeonRainyNight
+                        ? ChineseUiStyleFactory.ButtonAccent
+                        : ChineseUiStyleFactory.ButtonNormal;
+                }
+            }
+        }
+
+        private static string FormatWeatherMode(WeatherMode mode)
+        {
+            return mode == WeatherMode.NeonRainyNight ? "霓虹雨夜" : "晴朗黄昏";
         }
 
         public void SetStatusMessage(string message)
@@ -248,6 +309,17 @@ namespace NeonDistrict.UI.Screens
             EmitSettingsChanged();
         }
 
+        public void SetWeatherMode(WeatherMode mode, bool notify = true)
+        {
+            CurrentWeatherMode = mode;
+            RefreshWeatherVisuals();
+            if (notify)
+            {
+                SetStatusMessage($"大气光照与天气模式已切换为【{FormatWeatherMode(mode)}】");
+                OnWeatherModeRequested?.Invoke(mode);
+            }
+        }
+
         public void SetVisible(bool visible)
         {
             gameObject.SetActive(visible);
@@ -273,6 +345,7 @@ namespace NeonDistrict.UI.Screens
                 }
             }
             RefreshQualityVisuals();
+            RefreshWeatherVisuals();
         }
 
         private void RefreshQualityVisuals()

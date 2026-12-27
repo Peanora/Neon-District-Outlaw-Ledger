@@ -221,6 +221,7 @@ namespace NeonDistrict.UI.Screens
             // 3. Domain compliance (Vehicles, Contracts, Factions, Combat)
             var vehicles = _session.Vehicles.GetAllOwnedVehicles();
             int vParked = 0, vStreet = 0, vDamaged = 0, vImpound = 0;
+            int vArmored = 0, vNitro = 0, vInsured = 0;
             for (int i = 0; i < vehicles.Count; i++)
             {
                 switch (vehicles[i].State)
@@ -229,6 +230,12 @@ namespace NeonDistrict.UI.Screens
                     case VehicleState.StreetInUse: vStreet++; break;
                     case VehicleState.DamagedNeedsRepair: vDamaged++; break;
                     case VehicleState.PoliceImpounded: vImpound++; break;
+                }
+                if (vehicles[i].Upgrades != null)
+                {
+                    if (vehicles[i].Upgrades.HasArmorReinforcement) vArmored++;
+                    if (vehicles[i].Upgrades.HasNitroExpansion) vNitro++;
+                    if (vehicles[i].Upgrades.HasVehicleInsurance) vInsured++;
                 }
             }
 
@@ -240,12 +247,20 @@ namespace NeonDistrict.UI.Screens
                 facSb.Append($"{standings[i].DisplayName}:{standings[i].Reputation:+#;-#;0}");
             }
 
+            var alertState = _session.GetCityAlertState();
+            string alertName = alertState != null && !string.IsNullOrWhiteSpace(alertState.DisplayName)
+                ? alertState.DisplayName
+                : s.CurrentCityAlert.ToString();
+            double taxAddPct = alertState != null ? alertState.BlackMarketFeeSurcharge * 100.0 : 0.0;
+            string weatherLabel = s.CurrentWeatherMode == WeatherMode.NeonRainyNight ? "霓虹雨夜" : "晴朗黄昏";
+
             string contractStr = s.HasActiveContract ? $"{s.ActiveContractId} [{s.ActiveContractStage}]" : "空闲（无悬挂任务）";
             _domainText.text =
-                $"载具唯一四态：{(s.VehiclesCompliant ? "<color=#10B981>OK</color>" : "<color=#EF4444>FAIL</color>")} (共{s.OwnedVehicleCount}辆: 车库{vParked}/街头{vStreet}/损毁{vDamaged}/扣押{vImpound})\n" +
+                $"载具唯一四态：{(s.VehiclesCompliant ? "<color=#10B981>OK</color>" : "<color=#EF4444>FAIL</color>")} (共{s.OwnedVehicleCount}辆: 车库{vParked}/街头{vStreet}/损毁{vDamaged}/扣押{vImpound} · 装甲{vArmored}/氮气{vNitro}/投保{vInsured})\n" +
                 $"多阶段合约：{contractStr}\n" +
                 $"势力声望边界：{(s.FactionsInBounds ? "<color=#10B981>OK</color>" : "<color=#EF4444>FAIL</color>")} ({facSb})\n" +
-                $"战斗数值边界：{(s.CombatInBounds ? "<color=#10B981>OK</color>" : "<color=#EF4444>FAIL</color>")} (HP {_session.Combat.Health}/{_session.Combat.MaxHealth} · 护甲 {_session.Combat.Armor}/{_session.Combat.MaxArmor} · 通缉 ★{_session.Combat.WantedLevel})";
+                $"战斗数值边界：{(s.CombatInBounds ? "<color=#10B981>OK</color>" : "<color=#EF4444>FAIL</color>")} (HP {_session.Combat.Health}/{_session.Combat.MaxHealth} · 护甲 {_session.Combat.Armor}/{_session.Combat.MaxArmor} · 通缉 ★{_session.Combat.WantedLevel})\n" +
+                $"街区警戒与天气：【{alertName}】(+{taxAddPct:F0}% 黑市附加 · 路障 {alertState?.RoadblockCount ?? 0})  |  大气模式：{weatherLabel}";
 
             // 4. Multi-slot Save SHA-256 & Backup Health
             string saveBadge = s.SaveHealthOk ? "<color=#10B981><b>[SHA-256 校验健康]</b></color>" : "<color=#EF4444><b>[检测到损坏/异常]</b></color>";

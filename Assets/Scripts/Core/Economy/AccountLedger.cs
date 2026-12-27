@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using NeonDistrict.Core.Config;
 using NeonDistrict.Core.Events;
 using NeonDistrict.Core.Models;
@@ -84,7 +85,7 @@ namespace NeonDistrict.Core.Economy
             };
         }
 
-        public long CalculateLaunderFee(long amount, int wantedLevel, string channelId)
+        public long CalculateLaunderFee(long amount, int wantedLevel, string channelId, double alertFeeSurcharge = 0d)
         {
             if (amount <= 0)
             {
@@ -101,8 +102,10 @@ namespace NeonDistrict.Core.Economy
             int maxWanted = _catalog != null ? _catalog.Data.Limits.MaxWantedLevel : 5;
             int clampedWanted = Math.Max(minWanted, Math.Min(maxWanted, wantedLevel));
 
-            double rawRate = channel.BaseFeeRate + clampedWanted * channel.WantedSurchargePerStar;
-            double effectiveRate = Math.Max(0.0, Math.Min(channel.MaxFeeRate, Math.Min(1.0, rawRate)));
+            double minRate = Math.Max(0.0, Math.Min(1.0, channel.MinFeeRate));
+            double maxRate = Math.Max(minRate, Math.Min(1.0, channel.MaxFeeRate));
+            double rawRate = channel.BaseFeeRate + clampedWanted * channel.WantedSurchargePerStar + alertFeeSurcharge;
+            double effectiveRate = Math.Max(minRate, Math.Min(maxRate, rawRate));
             long fee = (long)Math.Round(amount * effectiveRate, MidpointRounding.AwayFromZero);
             if (fee < 0) fee = 0;
             if (fee > amount) fee = amount;
@@ -388,7 +391,8 @@ namespace NeonDistrict.Core.Economy
             int wantedLevel,
             string channelId,
             string idempotencyKey,
-            string note = "")
+            string note = "",
+            double alertFeeSurcharge = 0d)
         {
             LedgerResult keyCheck;
             if (!TryCheckIdempotency(idempotencyKey, out keyCheck))
@@ -410,11 +414,20 @@ namespace NeonDistrict.Core.Economy
                 return LedgerResult.Failure(LedgerErrors.InsufficientFunds, "Insufficient Dirty balance.");
             }
 
-            long fee = CalculateLaunderFee(grossAmount, wantedLevel, channelId);
+            long fee = CalculateLaunderFee(grossAmount, wantedLevel, channelId, alertFeeSurcharge);
             long net = grossAmount - fee;
 
             _balances[AccountType.Dirty] -= grossAmount;
             _balances[channel.TargetAccount] += net;
+
+            Dictionary<string, string> meta = null;
+            if (alertFeeSurcharge != 0d)
+            {
+                meta = new Dictionary<string, string>
+                {
+                    { "alertFeeSurcharge", alertFeeSurcharge.ToString("R", CultureInfo.InvariantCulture) }
+                };
+            }
 
             var tx = CommitTransaction(
                 TransactionType.Launder,
@@ -428,7 +441,8 @@ namespace NeonDistrict.Core.Economy
                 wantedLevel,
                 idempotencyKey,
                 note,
-                DomainEventType.LedgerLaunder);
+                DomainEventType.LedgerLaunder,
+                meta);
 
             return LedgerResult.Success(tx);
         }
@@ -532,7 +546,16 @@ namespace NeonDistrict.Core.Economy
                         res = ledger.ForfeitEscrow(evt.Amount, evt.IdempotencyKey, evt.Reason);
                         break;
                     case DomainEventType.LedgerLaunder:
-                        res = ledger.LaunderDirtyMoney(evt.Amount, evt.WantedLevel, evt.ChannelId, evt.IdempotencyKey, evt.Reason);
+                        double surcharge = 0d;
+                        if (evt.Metadata != null)
+                        {
+                            string surchargeStr;
+                            if (evt.Metadata.TryGetValue("alertFeeSurcharge", out surchargeStr))
+                            {
+                                double.TryParse(surchargeStr, NumberStyles.Float, CultureInfo.InvariantCulture, out surcharge);
+                            }
+                        }
+                        res = ledger.LaunderDirtyMoney(evt.Amount, evt.WantedLevel, evt.ChannelId, evt.IdempotencyKey, evt.Reason, surcharge);
                         break;
                 }
 
@@ -570,6 +593,8 @@ namespace NeonDistrict.Core.Economy
             return purpose == TransactionPurpose.VehiclePurchase
                 || purpose == TransactionPurpose.VehicleImpoundRedeem
                 || purpose == TransactionPurpose.VehicleRepair
+                || purpose == TransactionPurpose.VehicleUpgrade
+                || purpose == TransactionPurpose.VehicleInsurancePremium
                 || purpose == TransactionPurpose.ContractDeposit
                 || purpose == TransactionPurpose.Fine;
         }
@@ -592,6 +617,7 @@ namespace NeonDistrict.Core.Economy
                 {
                     Id = "safehouse_terminal",
                     DisplayName = "安全屋洗钱终端",
+                    MinFeeRate = 0.05,
                     BaseFeeRate = 0.15,
                     WantedSurchargePerStar = 0.04,
                     MaxFeeRate = 0.55,
@@ -615,7 +641,8 @@ namespace NeonDistrict.Core.Economy
             int wantedLevel,
             string idempotencyKey,
             string note,
-            DomainEventType eventType)
+            DomainEventType eventType,
+            Dictionary<string, string> metadata = null)
         {
             long seq = _nextSequenceNumber++;
             string timestamp = DateTime.UtcNow.ToString("O");
@@ -658,7 +685,7 @@ namespace NeonDistrict.Core.Economy
                     wantedLevel,
                     channelId,
                     note,
-                    null,
+                    metadata,
                     timestamp);
             }
 

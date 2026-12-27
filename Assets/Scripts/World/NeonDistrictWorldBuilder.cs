@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using NeonDistrict.Core.Models;
 using UnityEngine;
 
 namespace NeonDistrict.World
@@ -14,6 +15,11 @@ namespace NeonDistrict.World
         public int SpawnedVehiclesCount;
         public int SpawnedPropsCount;
         public Bounds WorldBounds;
+        public DynamicWeatherLightingController WeatherController;
+        public Material AsphaltMaterial;
+        public List<Material> NeonEmissiveMaterials = new List<Material>();
+        public List<Light> StreetLights = new List<Light>();
+        public Transform RainAnchor;
     }
 
     public static class NeonDistrictWorldBuilder
@@ -74,6 +80,11 @@ namespace NeonDistrict.World
             var neonAmberMat = RealisticAssetCatalog.CreateEmissiveMaterial(
                 "Mat_NeonAmber", new Color(1f, 0.52f, 0.12f), new Color(1f, 0.48f, 0.10f), 3.0f, catalog);
 
+            result.AsphaltMaterial = asphaltMat;
+            if (neonCyanMat != null) result.NeonEmissiveMaterials.Add(neonCyanMat);
+            if (neonAmberMat != null) result.NeonEmissiveMaterials.Add(neonAmberMat);
+            if (laneMarkMat != null) result.NeonEmissiveMaterials.Add(laneMarkMat);
+
             BuildRoadAndSidewalks(root.transform, asphaltMat, sidewalkMat, curbMat, laneMarkMat);
             BuildCommercialPlaza(root.transform, catalog, neonCyanMat, result);
             BuildResidentialAlleys(root.transform, catalog, result);
@@ -82,7 +93,40 @@ namespace NeonDistrict.World
             BuildStreetFurnitureAndVehicles(root.transform, catalog, result);
             BuildPerimeterEnclosure(root.transform, catalog, result);
 
+            result.RainAnchor = CreateAnchor(root.transform, "Weather_RainAnchor", new Vector3(0f, 15f, 0f));
+            var weatherController = root.AddComponent<DynamicWeatherLightingController>();
+            weatherController.RegisterRoadMaterial(asphaltMat, 0.28f);
+            weatherController.RegisterNeonMaterial(neonCyanMat, new Color(0.15f, 0.85f, 1f), 3.2f);
+            weatherController.RegisterNeonMaterial(neonAmberMat, new Color(1f, 0.48f, 0.10f), 3.0f);
+            weatherController.RegisterNeonMaterial(laneMarkMat, new Color(0.95f, 0.78f, 0.35f), 2.5f);
+            for (int i = 0; i < result.StreetLights.Count; i++)
+            {
+                var streetLight = result.StreetLights[i];
+                if (streetLight != null)
+                {
+                    weatherController.RegisterStreetlight(streetLight, streetLight.intensity);
+                }
+            }
+            weatherController.Initialize(catalog, result.RainAnchor, WeatherMode.ClearDusk);
+            result.WeatherController = weatherController;
+
             return result;
+        }
+
+        public static DynamicWeatherLightingController EnsureWeatherController(
+            GameObject worldRoot,
+            RealisticAssetCatalog catalog)
+        {
+            if (worldRoot == null) return null;
+            var controller = worldRoot.GetComponent<DynamicWeatherLightingController>()
+                             ?? worldRoot.GetComponentInChildren<DynamicWeatherLightingController>(true);
+            if (controller == null)
+            {
+                controller = worldRoot.AddComponent<DynamicWeatherLightingController>();
+            }
+            controller.AutoDiscoverWorldTargets(worldRoot);
+            controller.Initialize(catalog, controller.RainAnchor, controller.CurrentMode);
+            return controller;
         }
 
         public static void ConfigureEnvironmentLighting(RealisticAssetCatalog catalog)
@@ -215,7 +259,8 @@ namespace NeonDistrict.World
 
             // Emissive landmark beacon strip in Commercial Plaza
             CreateLandmarkNeonSign(group, "Commercial_NeonBanner", new Vector3(20f, 7.5f, 18f), new Vector3(7.5f, 1.1f, 0.35f), neonMat);
-            CreatePointLight(group, "Commercial_PlazaLight", new Vector3(36f, 9f, 36f), new Color(0.55f, 0.85f, 1f), 28f, 34f);
+            var plazaLight = CreatePointLight(group, "Commercial_PlazaLight", new Vector3(36f, 9f, 36f), new Color(0.55f, 0.85f, 1f), 28f, 34f);
+            result.StreetLights.Add(plazaLight);
         }
 
         private static void BuildResidentialAlleys(
@@ -242,7 +287,8 @@ namespace NeonDistrict.World
             PlaceGroundedAsset(catalog.utilityBoxPrefab, group, "Alley_UtilityBox_1", new Vector3(-41f, SidewalkHeight, 32f), 0f, 1.6f, true, false, ref result.SpawnedPropsCount);
             PlaceGroundedAsset(catalog.trashCanPrefab, group, "Alley_TrashCan_1", new Vector3(-43f, SidewalkHeight, 44f), 45f, 1.0f, true, false, ref result.SpawnedPropsCount);
             PlaceGroundedAsset(catalog.chainlinkFencePrefab, group, "Alley_Fence_1", new Vector3(-42f, SidewalkHeight, 52f), 90f, 4.0f, true, false, ref result.SpawnedPropsCount);
-            CreatePointLight(group, "Residential_AlleyLight", new Vector3(-42f, 6.5f, 42f), new Color(1f, 0.78f, 0.48f), 22f, 26f);
+            var alleyLight = CreatePointLight(group, "Residential_AlleyLight", new Vector3(-42f, 6.5f, 42f), new Color(1f, 0.78f, 0.48f), 22f, 26f);
+            result.StreetLights.Add(alleyLight);
         }
 
         private static void BuildIndustrialDock(
@@ -269,7 +315,8 @@ namespace NeonDistrict.World
             PlaceGroundedAsset(catalog.chainlinkFencePrefab, group, "Dock_Fence_1", new Vector3(-18f, SidewalkHeight, -44f), 0f, 4.5f, true, false, ref result.SpawnedPropsCount);
 
             CreateLandmarkNeonSign(group, "Industrial_AlarmBeacon", new Vector3(-30f, 6.2f, -54f), new Vector3(4.5f, 0.8f, 0.35f), neonAmberMat);
-            CreatePointLight(group, "Industrial_DockLight", new Vector3(-40f, 8f, -38f), new Color(1f, 0.62f, 0.28f), 25f, 32f);
+            var dockLight = CreatePointLight(group, "Industrial_DockLight", new Vector3(-40f, 8f, -38f), new Color(1f, 0.62f, 0.28f), 25f, 32f);
+            result.StreetLights.Add(dockLight);
         }
 
         private static void BuildSafehouseGarage(
@@ -434,8 +481,14 @@ namespace NeonDistrict.World
 
             for (int i = 0; i < lampPositions.Length; i++)
             {
-                PlaceGroundedAsset(catalog.streetLampPrefab, street, $"StreetLamp_{i + 1}", lampPositions[i], i * 90f, 6.2f, true, false, ref result.SpawnedPropsCount);
-                CreatePointLight(street, $"StreetLampLight_{i + 1}", lampPositions[i] + Vector3.up * 5.6f, new Color(1f, 0.82f, 0.56f), 14f, 18f);
+                float lampYaw = i * 90f;
+                var lamp = PlaceGroundedAsset(catalog.streetLampPrefab, street, $"StreetLamp_{i + 1}", lampPositions[i], lampYaw, 6.2f, false, false, ref result.SpawnedPropsCount);
+                var lampBounds = EnsureStreetLampUprightAndGrounded(lamp, catalog.streetLampPrefab, lampPositions[i], lampYaw);
+                Vector3 lightPos = lamp != null && lampBounds.size.y > 0.5f
+                    ? new Vector3(lampBounds.center.x, lampBounds.max.y - Mathf.Min(0.6f, lampBounds.size.y * 0.12f), lampBounds.center.z)
+                    : lampPositions[i] + Vector3.up * 5.6f;
+                var lampLight = CreatePointLight(street, $"StreetLampLight_{i + 1}", lightPos, new Color(1f, 0.82f, 0.56f), 14f, 18f);
+                result.StreetLights.Add(lampLight);
             }
 
             PlaceGroundedAsset(catalog.fireHydrantPrefab, street, "Street_FireHydrant_1", new Vector3(10.2f, SidewalkHeight, 12.5f), 0f, 0.9f, true, false, ref result.SpawnedPropsCount);
@@ -451,6 +504,69 @@ namespace NeonDistrict.World
             {
                 MountArmoredWheels(armored, catalog.armoredPoliceWheelPrefab);
             }
+        }
+
+        private static Bounds EnsureStreetLampUprightAndGrounded(
+            GameObject lamp,
+            GameObject prefab,
+            Vector3 targetGroundPos,
+            float yawDegrees)
+        {
+            if (lamp == null)
+            {
+                return new Bounds(targetGroundPos, Vector3.zero);
+            }
+
+            Bounds bounds = ComputeCombinedBounds(lamp);
+            if (bounds.size.sqrMagnitude <= 0.0001f)
+            {
+                return bounds;
+            }
+
+            float maxHoriz = Mathf.Max(bounds.size.x, bounds.size.z);
+            if (bounds.size.y <= maxHoriz * 1.5f)
+            {
+                if (prefab != null)
+                {
+                    lamp.transform.rotation = Quaternion.Euler(0f, yawDegrees, 0f) * prefab.transform.localRotation;
+                    bounds = ComputeCombinedBounds(lamp);
+                    maxHoriz = Mathf.Max(bounds.size.x, bounds.size.z);
+                }
+
+                if (bounds.size.y <= maxHoriz * 1.5f)
+                {
+                    Quaternion standUp = bounds.size.z >= bounds.size.x
+                        ? Quaternion.Euler(-90f, 0f, 0f)
+                        : Quaternion.Euler(0f, 0f, 90f);
+                    lamp.transform.rotation = standUp * lamp.transform.rotation;
+                    bounds = ComputeCombinedBounds(lamp);
+                }
+            }
+
+            Vector3 groundOffset = new Vector3(
+                targetGroundPos.x - bounds.center.x,
+                targetGroundPos.y - bounds.min.y,
+                targetGroundPos.z - bounds.center.z);
+            if (!float.IsNaN(groundOffset.x) && !float.IsNaN(groundOffset.y) && !float.IsNaN(groundOffset.z))
+            {
+                lamp.transform.position += groundOffset;
+                bounds = ComputeCombinedBounds(lamp);
+            }
+
+            if (lamp.GetComponentInChildren<Collider>() == null && bounds.size.sqrMagnitude > 0.0001f)
+            {
+                var box = lamp.AddComponent<BoxCollider>();
+                box.center = lamp.transform.InverseTransformPoint(bounds.center);
+                Vector3 localX = lamp.transform.InverseTransformVector(new Vector3(bounds.size.x, 0f, 0f));
+                Vector3 localY = lamp.transform.InverseTransformVector(new Vector3(0f, bounds.size.y, 0f));
+                Vector3 localZ = lamp.transform.InverseTransformVector(new Vector3(0f, 0f, bounds.size.z));
+                box.size = new Vector3(
+                    Mathf.Abs(localX.x) + Mathf.Abs(localY.x) + Mathf.Abs(localZ.x),
+                    Mathf.Abs(localX.y) + Mathf.Abs(localY.y) + Mathf.Abs(localZ.y),
+                    Mathf.Abs(localX.z) + Mathf.Abs(localY.z) + Mathf.Abs(localZ.z));
+            }
+
+            return bounds;
         }
 
         private static void MountArmoredWheels(GameObject armoredRoot, GameObject wheelPrefab)
@@ -655,7 +771,7 @@ namespace NeonDistrict.World
             sign.GetComponent<Renderer>().sharedMaterial = mat;
         }
 
-        private static void CreatePointLight(Transform parent, string name, Vector3 pos, Color color, float range, float intensity)
+        private static Light CreatePointLight(Transform parent, string name, Vector3 pos, Color color, float range, float intensity)
         {
             var go = new GameObject(name);
             go.transform.SetParent(parent, false);
@@ -666,6 +782,7 @@ namespace NeonDistrict.World
             light.range = range;
             light.intensity = intensity;
             light.shadows = LightShadows.None;
+            return light;
         }
     }
 }

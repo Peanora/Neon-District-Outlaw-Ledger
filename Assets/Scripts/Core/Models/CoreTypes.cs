@@ -40,7 +40,10 @@ namespace NeonDistrict.Core.Models
         AtmWithdraw = 13,
         Launder = 14,
         Bounty = 15,
-        Fine = 16
+        Fine = 16,
+        VehicleUpgrade = 17,
+        VehicleInsurancePremium = 18,
+        VehicleInsuranceClaim = 19
     }
 
     public enum VehicleState
@@ -83,7 +86,32 @@ namespace NeonDistrict.Core.Models
         ContractStageChanged = 8,
         FactionReputationChanged = 9,
         WantedLevelChanged = 10,
+        CityAlertChanged = 11,
+        VehicleUpgradePurchased = 12,
+        VehicleInsuranceClaimed = 13,
+        WeatherModeChanged = 14,
         Custom = 99
+    }
+
+    public enum CityAlertLevel
+    {
+        Low = 0,
+        Medium = 1,
+        High = 2,
+        Lockdown = 3
+    }
+
+    public enum VehicleUpgradeType
+    {
+        ArmorReinforcement = 0,
+        NitroExpansion = 1,
+        VehicleInsurance = 2
+    }
+
+    public enum WeatherMode
+    {
+        ClearDusk = 0,
+        NeonRainyNight = 1
     }
 
     public static class LedgerErrors
@@ -205,6 +233,7 @@ namespace NeonDistrict.Core.Models
     {
         public string Id { get; set; }
         public string DisplayName { get; set; }
+        public double MinFeeRate { get; set; }
         public double BaseFeeRate { get; set; }
         public double WantedSurchargePerStar { get; set; }
         public double MaxFeeRate { get; set; }
@@ -214,6 +243,70 @@ namespace NeonDistrict.Core.Models
         public AccountType TargetAccount { get; set; }
         public string RequiredFactionId { get; set; }
         public int MinReputation { get; set; }
+    }
+
+    public sealed class CityAlertTierConfig
+    {
+        public CityAlertLevel Level { get; set; }
+        public string DisplayName { get; set; }
+        public int MinCrimeScore { get; set; }
+        public int MinPeakWanted { get; set; }
+        public double LaunderFeeSurcharge { get; set; }
+        public int RoadblockCount { get; set; }
+        public double PatrolDensityMultiplier { get; set; }
+        public List<string> RestrictedItemIds { get; set; }
+
+        public CityAlertTierConfig()
+        {
+            RestrictedItemIds = new List<string>();
+        }
+    }
+
+    public sealed class CityAlertConfig
+    {
+        public int CrimeDecaySeconds { get; set; }
+        public int ScorePerCrimeEvent { get; set; }
+        public int ScorePerWantedStar { get; set; }
+        public List<CityAlertTierConfig> Tiers { get; set; }
+
+        public CityAlertConfig()
+        {
+            Tiers = new List<CityAlertTierConfig>();
+        }
+    }
+
+    public sealed class VehicleUpgradeConfig
+    {
+        public string Id { get; set; }
+        public VehicleUpgradeType UpgradeType { get; set; }
+        public string DisplayName { get; set; }
+        public string Description { get; set; }
+        public long Cost { get; set; }
+        public int MaxLevel { get; set; }
+        public double DurabilityBonusRatio { get; set; }
+        public int FlatDurabilityBonus { get; set; }
+        public double NitroCapacityBonusRatio { get; set; }
+        public double FlatNitroBonus { get; set; }
+        public double RepairDiscountRate { get; set; }
+        public double ImpoundDiscountRate { get; set; }
+        public int MaxClaimsPerPolicy { get; set; }
+    }
+
+    public sealed class WeatherPresetConfig
+    {
+        public WeatherMode Mode { get; set; }
+        public string Id { get; set; }
+        public string DisplayName { get; set; }
+        public double TransitionDurationSeconds { get; set; }
+        public double SunIntensity { get; set; }
+        public double SunColorTemperature { get; set; }
+        public double AmbientIntensity { get; set; }
+        public double FogDensity { get; set; }
+        public double NeonEmissionMultiplier { get; set; }
+        public double StreetlightIntensityMultiplier { get; set; }
+        public double RainParticleRate { get; set; }
+        public double RoadWetnessSmoothness { get; set; }
+        public double AmbientRainVolume { get; set; }
     }
 
     public sealed class GameCatalogData
@@ -227,6 +320,9 @@ namespace NeonDistrict.Core.Models
         public List<ArmorItemConfig> ArmorItems { get; set; }
         public List<ContractConfig> Contracts { get; set; }
         public List<LaunderChannelConfig> LaunderChannels { get; set; }
+        public CityAlertConfig CityAlert { get; set; }
+        public List<VehicleUpgradeConfig> VehicleUpgrades { get; set; }
+        public List<WeatherPresetConfig> WeatherPresets { get; set; }
 
         public GameCatalogData()
         {
@@ -236,6 +332,8 @@ namespace NeonDistrict.Core.Models
             ArmorItems = new List<ArmorItemConfig>();
             Contracts = new List<ContractConfig>();
             LaunderChannels = new List<LaunderChannelConfig>();
+            VehicleUpgrades = new List<VehicleUpgradeConfig>();
+            WeatherPresets = new List<WeatherPresetConfig>();
         }
     }
 

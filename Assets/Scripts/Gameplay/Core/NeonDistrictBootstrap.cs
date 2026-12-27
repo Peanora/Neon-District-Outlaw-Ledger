@@ -1,9 +1,13 @@
 using System;
 using System.Collections.Generic;
+using NeonDistrict.Core.Models;
+using NeonDistrict.Gameplay.Contracts;
 using NeonDistrict.Gameplay.Player;
+using NeonDistrict.Gameplay.Wanted;
 using NeonDistrict.World;
 using UnityEngine;
 using UnityEngine.InputSystem;
+using UnityEngine.Rendering.Universal;
 using UnityEngine.SceneManagement;
 
 namespace NeonDistrict.Gameplay.Core
@@ -238,6 +242,20 @@ namespace NeonDistrict.Gameplay.Core
         public RuntimeFocusState FocusState { get; private set; }
         public UrbanAudioController AudioController { get; private set; }
         public ThirdPersonPlayerRig PlayerRig { get; private set; }
+        public DynamicWeatherLightingController WeatherController { get; private set; }
+        public CityRoadblockDirector RoadblockDirector { get; private set; }
+        public ContractWorldOrchestrator ContractOrchestrator { get; private set; }
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void ResetStaticStateForDomainReloadDisabled()
+        {
+            if (_sceneHookRegistered)
+            {
+                SceneManager.sceneLoaded -= OnSceneLoaded;
+            }
+            Instance = null;
+            _sceneHookRegistered = false;
+        }
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         public static void EnsureBootstrappedOnAfterSceneLoad()
@@ -293,11 +311,23 @@ namespace NeonDistrict.Gameplay.Core
 
         public void InitializeIfNeeded()
         {
-            if (IsInitialized) return;
+            bool coreReady = IsInitialized
+                && WorldResult != null
+                && WorldResult.WorldRoot != null
+                && PlayerRig != null
+                && WeatherController != null
+                && RoadblockDirector != null
+                && ContractOrchestrator != null
+                && Camera.main != null;
+            if (coreReady) return;
+
             IsInitialized = true;
             Instance = this;
 
-            Catalog = RealisticAssetCatalog.LoadOrCreateRuntime();
+            if (Catalog == null)
+            {
+                Catalog = RealisticAssetCatalog.LoadOrCreateRuntime();
+            }
 
             // Build world if not already baked into the scene
             var existingWorld = GameObject.Find(NeonDistrictWorldBuilder.WorldRootName);
@@ -305,29 +335,86 @@ namespace NeonDistrict.Gameplay.Core
             {
                 WorldResult = NeonDistrictWorldBuilder.BuildWorld(Catalog, destroyExisting: false);
             }
-            else
+            else if (WorldResult == null || WorldResult.WorldRoot != existingWorld)
             {
                 NeonDistrictWorldBuilder.ConfigureEnvironmentLighting(Catalog);
                 WorldResult = CollectExistingWorldResult(existingWorld, Catalog);
             }
 
-            AudioController = GetComponent<UrbanAudioController>() ?? gameObject.AddComponent<UrbanAudioController>();
-            AudioController.Initialize(Catalog);
-
-            FocusState = GetComponent<RuntimeFocusState>() ?? gameObject.AddComponent<RuntimeFocusState>();
-            FocusState.Initialize(AudioController);
-
-            Camera mainCam = EnsureMainCamera();
-            PlayerRig = FindFirstObjectByType<ThirdPersonPlayerRig>();
-            if (PlayerRig == null)
+            if (AudioController == null)
             {
-                var playerGo = new GameObject("NeonDistrict_Player");
-                playerGo.transform.position = WorldResult.PlayerSpawnPoint;
-                playerGo.transform.rotation = Quaternion.identity;
-                PlayerRig = playerGo.AddComponent<ThirdPersonPlayerRig>();
+                AudioController = GetComponent<UrbanAudioController>() ?? gameObject.AddComponent<UrbanAudioController>();
+                AudioController.Initialize(Catalog);
             }
 
-            PlayerRig.Initialize(Catalog, mainCam, FocusState, AudioController);
+            if (FocusState == null)
+            {
+                FocusState = GetComponent<RuntimeFocusState>() ?? gameObject.AddComponent<RuntimeFocusState>();
+                FocusState.Initialize(AudioController);
+            }
+
+            Camera mainCam = EnsureMainCamera();
+
+            if (PlayerRig == null)
+            {
+                PlayerRig = FindFirstObjectByType<ThirdPersonPlayerRig>();
+                if (PlayerRig == null)
+                {
+                    var playerGo = new GameObject("NeonDistrict_Player");
+                    playerGo.transform.position = WorldResult.PlayerSpawnPoint;
+                    playerGo.transform.rotation = Quaternion.identity;
+                    PlayerRig = playerGo.AddComponent<ThirdPersonPlayerRig>();
+                }
+                PlayerRig.Initialize(Catalog, mainCam, FocusState, AudioController);
+            }
+
+            EnsureV2WorldSystems();
+        }
+
+        private void EnsureV2WorldSystems()
+        {
+            // 1. DynamicWeatherLightingController (clear dusk <-> neon rainy night)
+            if (WeatherController == null)
+            {
+                WeatherController = (WorldResult != null ? WorldResult.WeatherController : null)
+                    ?? DynamicWeatherLightingController.Instance
+                    ?? FindFirstObjectByType<DynamicWeatherLightingController>();
+
+                if (WeatherController == null)
+                {
+                    if (WorldResult != null && WorldResult.WorldRoot != null)
+                    {
+                        WeatherController = NeonDistrictWorldBuilder.EnsureWeatherController(WorldResult.WorldRoot, Catalog);
+                    }
+                    else
+                    {
+                        WeatherController = gameObject.AddComponent<DynamicWeatherLightingController>();
+                        WeatherController.Initialize(Catalog, null, WeatherMode.ClearDusk);
+                    }
+                }
+            }
+            if (WorldResult != null && WorldResult.WeatherController == null)
+            {
+                WorldResult.WeatherController = WeatherController;
+            }
+
+            // 2. CityRoadblockDirector (main avenue police roadblocks & alert linkage)
+            if (RoadblockDirector == null)
+            {
+                RoadblockDirector = GetComponent<CityRoadblockDirector>()
+                    ?? FindFirstObjectByType<CityRoadblockDirector>()
+                    ?? gameObject.AddComponent<CityRoadblockDirector>();
+                RoadblockDirector.Initialize(Catalog, AudioController);
+            }
+
+            // 3. ContractWorldOrchestrator (multi-stage contracts including contract_garage_heist)
+            if (ContractOrchestrator == null)
+            {
+                ContractOrchestrator = GetComponent<ContractWorldOrchestrator>()
+                    ?? FindFirstObjectByType<ContractWorldOrchestrator>()
+                    ?? gameObject.AddComponent<ContractWorldOrchestrator>();
+            }
+            ContractOrchestrator.BindRoadblockDirector(RoadblockDirector);
         }
 
         private static Camera EnsureMainCamera()
@@ -339,8 +426,17 @@ namespace NeonDistrict.Gameplay.Core
                 cam = camGo.AddComponent<Camera>();
                 camGo.AddComponent<AudioListener>();
             }
+            if (!cam.enabled) cam.enabled = true;
             cam.nearClipPlane = 0.15f;
             cam.farClipPlane = 450f;
+            cam.clearFlags = CameraClearFlags.Skybox;
+            cam.allowHDR = true;
+
+            var urpCam = cam.GetComponent<UniversalAdditionalCameraData>() ?? cam.gameObject.AddComponent<UniversalAdditionalCameraData>();
+            if (urpCam != null)
+            {
+                urpCam.renderPostProcessing = true;
+            }
             return cam;
         }
 

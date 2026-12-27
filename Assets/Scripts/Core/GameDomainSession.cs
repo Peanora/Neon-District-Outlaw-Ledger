@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Text;
@@ -34,6 +35,8 @@ namespace NeonDistrict.Core
         public bool SaveHealthOk { get; set; }
         public string SaveHealthSummary { get; set; }
         public IReadOnlyList<SaveSlotHealthReport> SlotHealthReports { get; set; }
+        public CityAlertLevel CurrentCityAlert { get; set; }
+        public WeatherMode CurrentWeatherMode { get; set; }
 
         public string FormatForF9Display()
         {
@@ -64,12 +67,18 @@ namespace NeonDistrict.Core
                 SaveHealthOk ? "OK" : "WARN",
                 ActiveSaveSlot,
                 SaveHealthSummary ?? string.Empty));
+            sb.AppendLine(string.Format(
+                "街区状态: 警戒={0} | 天气={1}",
+                CurrentCityAlert,
+                CurrentWeatherMode));
             return sb.ToString();
         }
     }
 
     public sealed class GameDomainSession
     {
+        public const string StoreEquipmentRestrictedError = "STORE_EQUIPMENT_RESTRICTED";
+
         private static readonly FieldInfo VehicleOwnedField =
             typeof(VehicleRegistry).GetField("_ownedVehicles", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly FieldInfo VehicleSoldField =
@@ -86,6 +95,7 @@ namespace NeonDistrict.Core
             typeof(ContractStateMachine).GetField("_nextRunNumber", BindingFlags.Instance | BindingFlags.NonPublic);
 
         private readonly DeterministicReplayEngine _replayEngine = new DeterministicReplayEngine();
+        private WeatherLightingState _weatherState = WeatherLightingState.CreateDefault(WeatherMode.ClearDusk);
 
         public ExternalConfigCatalog Catalog { get; private set; }
         public InitialEconomyConfig InitialEconomy { get; private set; }
@@ -95,6 +105,8 @@ namespace NeonDistrict.Core
         public VehicleRegistry Vehicles { get; private set; }
         public ContractStateMachine Contracts { get; private set; }
         public PlayerCombatModel Combat { get; private set; }
+        public CityAlertService CityAlert { get; private set; }
+        public WeatherLightingState WeatherState { get { return _weatherState.Clone(); } }
         public AtomicSaveSlotStore SaveStore { get; private set; }
 
         public int ActiveSaveSlot { get; private set; }
@@ -141,6 +153,194 @@ namespace NeonDistrict.Core
             return new GameDomainSession(catalog, saveDirectory, equipDefaultWeapons);
         }
 
+        public CityAlertState GetCityAlertState()
+        {
+            return CityAlert.GetState();
+        }
+
+        public CityAlertState RecordCrimeEvent(int crimeWeight, int currentWantedLevel, string idempotencyKey = "")
+        {
+            return CityAlert.RecordCrimeEvent(crimeWeight, currentWantedLevel, idempotencyKey);
+        }
+
+        public CityAlertState DecayCityAlert(double elapsedSeconds)
+        {
+            return CityAlert.DecayAlert(elapsedSeconds);
+        }
+
+        public double GetEffectiveBlackMarketFeeRate(string channelId)
+        {
+            LaunderChannelConfig channel;
+            if (string.IsNullOrWhiteSpace(channelId) || !Catalog.TryGetLaunderChannel(channelId, out channel))
+            {
+                throw new ArgumentException("Unknown launder channel: " + channelId, "channelId");
+            }
+
+            int minWanted = Catalog.Data != null && Catalog.Data.Limits != null ? Catalog.Data.Limits.MinWantedLevel : 0;
+            int maxWanted = Catalog.Data != null && Catalog.Data.Limits != null ? Catalog.Data.Limits.MaxWantedLevel : 5;
+            int clampedWanted = Math.Max(minWanted, Math.Min(maxWanted, Combat.WantedLevel));
+
+            double minRate = Math.Max(0.0, Math.Min(1.0, channel.MinFeeRate));
+            double maxRate = Math.Max(minRate, Math.Min(1.0, channel.MaxFeeRate));
+            double alertSurcharge = CityAlert != null ? CityAlert.GetBlackMarketFeeSurcharge() : 0.0;
+            double rawRate = channel.BaseFeeRate + clampedWanted * channel.WantedSurchargePerStar + alertSurcharge;
+            return Math.Max(minRate, Math.Min(maxRate, rawRate));
+        }
+
+        public bool IsStoreEquipmentRestricted(string itemId)
+        {
+            return CityAlert != null && CityAlert.IsEquipmentRestricted(itemId);
+        }
+
+        public LedgerResult PurchaseWeapon(string weaponId, AccountType paymentAccount, string idempotencyKey)
+        {
+            if (IsStoreEquipmentRestricted(weaponId))
+            {
+                return LedgerResult.Failure(
+                    StoreEquipmentRestrictedError,
+                    string.Format("当前街区处于{0}，正规商店已临时限购高危装备: {1}。", GetCityAlertState().DisplayName, weaponId));
+            }
+
+            WeaponConfig cfg;
+            if (string.IsNullOrWhiteSpace(weaponId) || !Catalog.TryGetWeapon(weaponId, out cfg))
+            {
+                return LedgerResult.Failure(LedgerErrors.InvalidAmount, "Unknown weapon: " + weaponId);
+            }
+
+            LedgerResult res = Ledger.RecordExpense(
+                paymentAccount,
+                cfg.Price,
+                TransactionPurpose.WeaponPurchase,
+                idempotencyKey,
+                "Buy weapon " + cfg.Id);
+            if (res.Ok && !res.IsIdempotentReplay)
+            {
+                int existingSlot = FindEquippedWeaponSlot(cfg.Id);
+                if (existingSlot < 0)
+                {
+                    int initialReserve = cfg.MagazineSize > 0
+                        ? Math.Min(cfg.MagazineSize * 2, cfg.MaxReserveAmmo)
+                        : 0;
+                    Combat.EquipWeapon(cfg, cfg.MagazineSize, initialReserve);
+                }
+                else if (cfg.MagazineSize > 0)
+                {
+                    Combat.AddReserveAmmo(existingSlot, cfg.MagazineSize);
+                }
+            }
+            return res;
+        }
+
+        public LedgerResult PurchaseArmor(string armorItemId, AccountType paymentAccount, string idempotencyKey)
+        {
+            if (IsStoreEquipmentRestricted(armorItemId))
+            {
+                return LedgerResult.Failure(
+                    StoreEquipmentRestrictedError,
+                    string.Format("当前街区处于{0}，正规商店已临时限购护甲装备: {1}。", GetCityAlertState().DisplayName, armorItemId));
+            }
+
+            return Combat.PurchaseArmorItem(armorItemId, paymentAccount, idempotencyKey);
+        }
+
+        public VehicleOperationResult PurchaseVehicle(string vehicleId, AccountType paymentAccount, string idempotencyKey)
+        {
+            if (IsStoreEquipmentRestricted(vehicleId))
+            {
+                return VehicleOperationResult.Failure(
+                    StoreEquipmentRestrictedError,
+                    string.Format("当前街区处于{0}，正规车行已临时限购高危载具: {1}。", GetCityAlertState().DisplayName, vehicleId));
+            }
+
+            return Vehicles.PurchaseVehicle(vehicleId, paymentAccount, idempotencyKey);
+        }
+
+        public LedgerResult LaunderDirtyMoney(
+            long grossAmount,
+            string channelId,
+            string idempotencyKey,
+            string note = "")
+        {
+            return LaunderDirtyMoney(grossAmount, Combat.WantedLevel, channelId, idempotencyKey, note);
+        }
+
+        public LedgerResult LaunderDirtyMoney(
+            long grossAmount,
+            int wantedLevel,
+            string channelId,
+            string idempotencyKey,
+            string note = "")
+        {
+            double surcharge = CityAlert != null ? CityAlert.GetBlackMarketFeeSurcharge() : 0.0;
+            return Ledger.LaunderDirtyMoney(grossAmount, wantedLevel, channelId, idempotencyKey, note, surcharge);
+        }
+
+        public VehicleOperationResult PurchaseVehicleUpgrade(
+            string vehicleId,
+            VehicleUpgradeType upgradeType,
+            AccountType paymentAccount,
+            string idempotencyKey)
+        {
+            return Vehicles.PurchaseUpgrade(vehicleId, upgradeType, paymentAccount, idempotencyKey);
+        }
+
+        public ContractOperationResult AdvanceGarageHeistStage(GarageHeistStage nextStage, string idempotencyKey)
+        {
+            return Contracts.AdvanceGarageHeistStage(nextStage, idempotencyKey);
+        }
+
+        public ContractOperationResult FailGarageHeistVehicleDestroyed(string targetVehicleId, string idempotencyKey)
+        {
+            return Contracts.FailContractVehicleDestroyed(targetVehicleId, idempotencyKey);
+        }
+
+        public WeatherLightingState GetWeatherLightingState()
+        {
+            return _weatherState.Clone();
+        }
+
+        public WeatherLightingState SetWeatherLightingState(
+            WeatherMode mode,
+            string idempotencyKey = "",
+            string reason = "")
+        {
+            return SetWeatherLightingState(CreateWeatherStateForMode(mode), idempotencyKey, reason);
+        }
+
+        public WeatherLightingState SetWeatherLightingState(
+            WeatherLightingState newState,
+            string idempotencyKey = "",
+            string reason = "")
+        {
+            WeatherLightingState normalized = NormalizeWeatherState(newState);
+            WeatherMode previousMode = _weatherState != null ? _weatherState.Mode : WeatherMode.ClearDusk;
+            _weatherState = normalized;
+
+            if (normalized.Mode != previousMode && EventLog != null)
+            {
+                EventLog.Append(
+                    DomainEventType.WeatherModeChanged,
+                    "weather",
+                    idempotencyKey ?? string.Empty,
+                    null,
+                    null,
+                    TransactionPurpose.General,
+                    0,
+                    0,
+                    0,
+                    string.Empty,
+                    string.IsNullOrEmpty(reason) ? ("Switch weather to " + normalized.Mode) : reason,
+                    new Dictionary<string, string>
+                    {
+                        { "fromMode", previousMode.ToString() },
+                        { "toMode", normalized.Mode.ToString() },
+                        { "presetId", normalized.PresetId ?? string.Empty }
+                    });
+            }
+
+            return _weatherState.Clone();
+        }
+
         public GameSaveSnapshot CaptureSnapshot(int slotIndex, string label = "")
         {
             var playerState = new PlayerSaveState
@@ -166,18 +366,26 @@ namespace NeonDistrict.Core
             }
 
             var vehicles = new List<VehicleSaveState>();
+            var vehicleUpgrades = new List<VehicleUpgradeAndInsuranceState>();
             IReadOnlyList<VehicleRecord> owned = Vehicles.GetAllOwnedVehicles();
             for (int i = 0; i < owned.Count; i++)
             {
                 VehicleRecord v = owned[i];
+                VehicleUpgradeAndInsuranceState upgrades = v.Upgrades != null
+                    ? v.Upgrades.Clone()
+                    : new VehicleUpgradeAndInsuranceState();
                 vehicles.Add(new VehicleSaveState
                 {
                     VehicleId = v.VehicleId,
                     State = v.State,
                     Durability = v.Durability,
+                    MaxDurability = v.MaxDurability,
+                    NitroCapacity = v.NitroCapacity,
                     PurchasePrice = v.PurchasePrice,
-                    IsSpawnedInScene = v.IsSpawnedInScene
+                    IsSpawnedInScene = v.IsSpawnedInScene,
+                    Upgrades = upgrades.Clone()
                 });
+                vehicleUpgrades.Add(upgrades);
             }
 
             var factions = new List<FactionSaveState>();
@@ -218,7 +426,10 @@ namespace NeonDistrict.Core
                 Factions = factions,
                 ActiveContract = Contracts.HasActiveContract ? ToContractSaveState(Contracts.ActiveContract) : null,
                 ContractHistory = history,
-                Events = events
+                Events = events,
+                CityAlert = CityAlert.GetState(),
+                VehicleUpgrades = vehicleUpgrades,
+                WeatherState = _weatherState.Clone()
             };
         }
 
@@ -315,12 +526,30 @@ namespace NeonDistrict.Core
                 {
                     VehicleSaveState vs = snapshot.Vehicles[i];
                     Vehicles.RegisterOwnedVehicle(vs.VehicleId, vs.State, vs.Durability);
-                    if (ownedVehicleMap != null && vs.PurchasePrice > 0)
+                    if (ownedVehicleMap != null)
                     {
                         VehicleRecord rec;
                         if (ownedVehicleMap.TryGetValue(vs.VehicleId, out rec))
                         {
-                            rec.PurchasePrice = vs.PurchasePrice;
+                            if (vs.PurchasePrice > 0)
+                            {
+                                rec.PurchasePrice = vs.PurchasePrice;
+                            }
+
+                            VehicleUpgradeAndInsuranceState upState = null;
+                            if (snapshot.VehicleUpgrades != null && i < snapshot.VehicleUpgrades.Count && snapshot.VehicleUpgrades[i] != null)
+                            {
+                                upState = snapshot.VehicleUpgrades[i];
+                            }
+                            else if (vs.Upgrades != null)
+                            {
+                                upState = vs.Upgrades;
+                            }
+
+                            if (upState != null)
+                            {
+                                ApplyRestoredVehicleUpgrades(rec, upState, vs);
+                            }
                         }
                     }
                 }
@@ -355,6 +584,13 @@ namespace NeonDistrict.Core
 
             Contracts = new ContractStateMachine(Catalog, Ledger, Factions, Vehicles, EventLog);
             RestoreContractsFromSnapshotAndEvents(snapshot, orderedEvents);
+
+            CityAlert = new CityAlertService(Catalog, EventLog);
+            CityAlert.RestoreState(snapshot.CityAlert);
+
+            _weatherState = snapshot.WeatherState != null
+                ? NormalizeWeatherState(snapshot.WeatherState)
+                : CreateWeatherStateForMode(WeatherMode.ClearDusk);
 
             // Restore the exact saved event log so sequence numbers continue cleanly from N+1
             EventLog.LoadEvents(savedEvents);
@@ -410,7 +646,16 @@ namespace NeonDistrict.Core
                         res = replayed.ForfeitEscrow(evt.Amount, evt.IdempotencyKey, evt.Reason);
                         break;
                     case DomainEventType.LedgerLaunder:
-                        res = replayed.LaunderDirtyMoney(evt.Amount, evt.WantedLevel, evt.ChannelId, evt.IdempotencyKey, evt.Reason);
+                        double surcharge = 0d;
+                        if (evt.Metadata != null)
+                        {
+                            string surchargeStr;
+                            if (evt.Metadata.TryGetValue("alertFeeSurcharge", out surchargeStr))
+                            {
+                                double.TryParse(surchargeStr, NumberStyles.Float, CultureInfo.InvariantCulture, out surcharge);
+                            }
+                        }
+                        res = replayed.LaunderDirtyMoney(evt.Amount, evt.WantedLevel, evt.ChannelId, evt.IdempotencyKey, evt.Reason, surcharge);
                         break;
                 }
 
@@ -463,7 +708,33 @@ namespace NeonDistrict.Core
             for (int i = 0; i < orderedEvents.Count; i++)
             {
                 DomainEvent evt = orderedEvents[i];
-                if (evt == null || evt.EventType != DomainEventType.VehicleStateChanged || evt.Metadata == null)
+                if (evt == null || evt.Metadata == null)
+                {
+                    continue;
+                }
+
+                if (evt.EventType == DomainEventType.VehicleUpgradePurchased)
+                {
+                    if (idempotentOps != null && !string.IsNullOrEmpty(evt.IdempotencyKey))
+                    {
+                        VehicleRecord upRec;
+                        Vehicles.TryGetVehicle(evt.AggregateId, out upRec);
+                        LedgerTransaction matchedUpTx;
+                        LedgerResult upLedgerRes = txByKey.TryGetValue(evt.IdempotencyKey, out matchedUpTx)
+                            ? LedgerResult.Success(matchedUpTx)
+                            : null;
+                        idempotentOps[evt.IdempotencyKey] = VehicleOperationResult.Success(
+                            upRec,
+                            upLedgerRes,
+                            false,
+                            evt.Amount,
+                            0,
+                            evt.Amount);
+                    }
+                    continue;
+                }
+
+                if (evt.EventType != DomainEventType.VehicleStateChanged)
                 {
                     continue;
                 }
@@ -752,6 +1023,7 @@ namespace NeonDistrict.Core
                 FactionId = hasCfg ? cfg.FactionId : string.Empty,
                 RivalFactionId = hasCfg ? cfg.RivalFactionId : string.Empty,
                 Stage = cs.Stage,
+                GarageHeistStage = cs.GarageHeistStage,
                 Approach = cs.Approach,
                 DepositAccount = cs.DepositAccount,
                 LockedDeposit = cs.LockedDeposit,
@@ -784,7 +1056,9 @@ namespace NeonDistrict.Core
                 EventLog.Events,
                 Ledger.GetSnapshot(),
                 Vehicles.GetAllOwnedVehicles(),
-                Factions.GetAllStandings());
+                Factions.GetAllStandings(),
+                CityAlert != null ? (CityAlertLevel?)CityAlert.CurrentLevel : null,
+                _weatherState != null ? (WeatherMode?)_weatherState.Mode : null);
         }
 
         public DomainAuditSummary GetAuditSummary()
@@ -839,7 +1113,9 @@ namespace NeonDistrict.Core
                 LastLoadStatus = LastLoadStatus,
                 SaveHealthOk = saveHealthOk,
                 SaveHealthSummary = saveHealthSummary,
-                SlotHealthReports = slotReports.AsReadOnly()
+                SlotHealthReports = slotReports.AsReadOnly(),
+                CurrentCityAlert = CityAlert != null ? CityAlert.CurrentLevel : CityAlertLevel.Low,
+                CurrentWeatherMode = _weatherState != null ? _weatherState.Mode : WeatherMode.ClearDusk
             };
         }
 
@@ -852,6 +1128,110 @@ namespace NeonDistrict.Core
             Vehicles = new VehicleRegistry(Catalog, Ledger, EventLog, Factions);
             Contracts = new ContractStateMachine(Catalog, Ledger, Factions, Vehicles, EventLog);
             Combat = new PlayerCombatModel(Catalog, Ledger, EventLog, equipDefaultWeapons);
+            CityAlert = new CityAlertService(Catalog, EventLog);
+            _weatherState = CreateWeatherStateForMode(WeatherMode.ClearDusk);
+        }
+
+        private int FindEquippedWeaponSlot(string weaponId)
+        {
+            IReadOnlyList<WeaponSlotState> weapons = Combat.Weapons;
+            for (int i = 0; i < weapons.Count; i++)
+            {
+                if (string.Equals(weapons[i].WeaponId, weaponId, StringComparison.Ordinal))
+                {
+                    return weapons[i].SlotIndex;
+                }
+            }
+            return -1;
+        }
+
+        private void ApplyRestoredVehicleUpgrades(
+            VehicleRecord rec,
+            VehicleUpgradeAndInsuranceState upState,
+            VehicleSaveState vs)
+        {
+            rec.Upgrades = upState.Clone();
+
+            VehicleConfig vcfg;
+            bool hasVcfg = Catalog.TryGetVehicle(rec.VehicleId, out vcfg);
+            int baseMaxDur = hasVcfg ? vcfg.MaxDurability : rec.MaxDurability;
+            double baseNitro = hasVcfg ? vcfg.NitroCapacity : rec.NitroCapacity;
+
+            int resolvedMaxDur = baseMaxDur;
+            if (rec.Upgrades.HasArmorReinforcement)
+            {
+                VehicleUpgradeConfig armorCfg;
+                if (Catalog.TryGetVehicleUpgradeByType(VehicleUpgradeType.ArmorReinforcement, out armorCfg))
+                {
+                    int ratioBonus = (int)Math.Round(
+                        baseMaxDur * Math.Max(0.0, armorCfg.DurabilityBonusRatio),
+                        MidpointRounding.AwayFromZero);
+                    resolvedMaxDur = baseMaxDur + Math.Max(0, ratioBonus + Math.Max(0, armorCfg.FlatDurabilityBonus));
+                }
+            }
+            if (vs != null && vs.MaxDurability > resolvedMaxDur)
+            {
+                resolvedMaxDur = vs.MaxDurability;
+            }
+            rec.MaxDurability = resolvedMaxDur;
+
+            if (vs != null)
+            {
+                int targetDur = vs.State == VehicleState.DamagedNeedsRepair
+                    ? 0
+                    : Math.Max(0, Math.Min(vs.Durability, rec.MaxDurability));
+                rec.Durability = targetDur;
+            }
+
+            double resolvedNitro = baseNitro + Math.Max(0.0, rec.Upgrades.BonusNitroCapacity);
+            if (rec.Upgrades.HasNitroExpansion && rec.Upgrades.BonusNitroCapacity <= 0.0)
+            {
+                VehicleUpgradeConfig nitroCfg;
+                if (Catalog.TryGetVehicleUpgradeByType(VehicleUpgradeType.NitroExpansion, out nitroCfg))
+                {
+                    double bonus = Math.Max(0.0, baseNitro * Math.Max(0.0, nitroCfg.NitroCapacityBonusRatio))
+                        + Math.Max(0.0, nitroCfg.FlatNitroBonus);
+                    rec.Upgrades.BonusNitroCapacity = bonus;
+                    resolvedNitro = baseNitro + bonus;
+                }
+            }
+            if (vs != null && vs.NitroCapacity > resolvedNitro)
+            {
+                resolvedNitro = vs.NitroCapacity;
+            }
+            rec.NitroCapacity = resolvedNitro;
+        }
+
+        private WeatherLightingState CreateWeatherStateForMode(WeatherMode mode)
+        {
+            WeatherLightingState state = WeatherLightingState.CreateDefault(mode);
+            WeatherPresetConfig preset;
+            if (Catalog != null && Catalog.TryGetWeatherPreset(mode, out preset))
+            {
+                if (!string.IsNullOrEmpty(preset.Id)) state.PresetId = preset.Id;
+                if (!string.IsNullOrEmpty(preset.DisplayName)) state.DisplayName = preset.DisplayName;
+            }
+            return state;
+        }
+
+        private WeatherLightingState NormalizeWeatherState(WeatherLightingState source)
+        {
+            if (source == null)
+            {
+                return CreateWeatherStateForMode(WeatherMode.ClearDusk);
+            }
+
+            WeatherLightingState defaults = CreateWeatherStateForMode(source.Mode);
+            return new WeatherLightingState
+            {
+                Mode = source.Mode,
+                TargetMode = source.IsTransitioning ? source.TargetMode : source.Mode,
+                IsTransitioning = source.IsTransitioning,
+                RainNightBlend = Math.Max(0.0, Math.Min(1.0, source.RainNightBlend)),
+                TransitionProgress = Math.Max(0.0, Math.Min(1.0, source.TransitionProgress)),
+                PresetId = string.IsNullOrWhiteSpace(source.PresetId) ? defaults.PresetId : source.PresetId,
+                DisplayName = string.IsNullOrWhiteSpace(source.DisplayName) ? defaults.DisplayName : source.DisplayName
+            };
         }
 
         private static InitialEconomyConfig CloneEconomy(InitialEconomyConfig source)
@@ -873,6 +1253,7 @@ namespace NeonDistrict.Core
                 RunId = state.RunId,
                 ContractId = state.ContractId,
                 Stage = state.Stage,
+                GarageHeistStage = state.GarageHeistStage,
                 Approach = state.Approach,
                 DepositAccount = state.DepositAccount,
                 LockedDeposit = state.LockedDeposit,

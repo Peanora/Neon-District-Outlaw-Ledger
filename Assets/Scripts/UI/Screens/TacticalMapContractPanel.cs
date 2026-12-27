@@ -58,6 +58,7 @@ namespace NeonDistrict.UI.Screens
         private Transform _contractListRoot;
         private Text _accountsHeaderText;
         private Text _activeContractText;
+        private Text _lastSettlementText;
         private Text _statusText;
         private Button _depositBankButton;
         private Button _depositCashButton;
@@ -79,6 +80,7 @@ namespace NeonDistrict.UI.Screens
         public string TrackedContractId { get; private set; } = string.Empty;
         public string StatusMessage => _statusText != null ? _statusText.text : string.Empty;
         public string ActiveContractSummary => _activeContractText != null ? _activeContractText.text : string.Empty;
+        public string DisplayedLastSettlementSummary => _lastSettlementText != null ? _lastSettlementText.text : string.Empty;
         public int DistrictCount => _districtTexts.Count;
         public int ContractRowCount => _contractRows.Count;
         public string LastIdempotencyKey => _lastRequestKey;
@@ -92,6 +94,7 @@ namespace NeonDistrict.UI.Screens
         public event Action<ContractOperationResult> OnContractAccepted;
         public event Action<ContractOperationResult> OnContractExecutionStarted;
         public event Action<ContractOperationResult> OnContractAborted;
+        public event Action<ContractOperationResult> OnContractFailed;
 
         public void Initialize(Transform parent, GameDomainSession session, UiStateMachineController uiController = null)
         {
@@ -329,6 +332,43 @@ namespace NeonDistrict.UI.Screens
             return res;
         }
 
+        public ContractOperationResult FailActiveContractVehicleDestroyed(string targetVehicleId = "", string idempotencyKey = null)
+        {
+            if (_session == null || !_session.Contracts.HasActiveContract)
+            {
+                SetStatus("当前没有正在执行的合约。", ChineseUiStyleFactory.AccentAmber);
+                return ContractOperationResult.Failure(ContractErrors.NoActiveContract, "No active contract.");
+            }
+
+            var active = _session.Contracts.ActiveContract;
+            string vehicleId = string.IsNullOrWhiteSpace(targetVehicleId) ? active.InvolvedVehicleId : targetVehicleId;
+            string key = string.IsNullOrWhiteSpace(idempotencyKey)
+                ? ResolveBurstIdempotencyKey($"fail_veh:{active.RunId}:{vehicleId}")
+                : idempotencyKey;
+
+            var res = _session.FailGarageHeistVehicleDestroyed(vehicleId, key);
+            LastOperationWasReplay = res.IsIdempotentReplay;
+
+            if (res.Ok)
+            {
+                if (string.Equals(TrackedContractId, active.ContractId, StringComparison.Ordinal))
+                {
+                    TrackedContractId = string.Empty;
+                }
+                SetStatus(
+                    $"目标载具损毁，合约失败清算：没收保证金 ¥{res.DepositForfeited:N0}，退还 ¥{res.DepositRefunded:N0}，载具已进入待修/扣押并下调势力声望。",
+                    ChineseUiStyleFactory.AccentCrimson);
+                OnContractFailed?.Invoke(res);
+            }
+            else
+            {
+                SetStatus($"失败清算异常：{FormatContractError(res.ErrorCode, res.ErrorMessage)}", ChineseUiStyleFactory.AccentCrimson);
+            }
+
+            Refresh();
+            return res;
+        }
+
         public void SetVisible(bool visible)
         {
             gameObject.SetActive(visible);
@@ -367,12 +407,20 @@ namespace NeonDistrict.UI.Screens
                 string vehicleInfo = !string.IsNullOrEmpty(active.InvolvedVehicleId)
                     ? $"  |  涉案载具：{active.InvolvedVehicleId}"
                     : string.Empty;
+                bool isGarageHeist = active.GarageHeistStage != GarageHeistStage.None ||
+                    string.Equals(active.ContractId, ContractStateMachine.GarageHeistContractId, StringComparison.Ordinal);
+                string stageLabel = isGarageHeist
+                    ? FormatGarageHeistStage(active.GarageHeistStage)
+                    : FormatStage(active.Stage);
                 string approachHint = active.Stage == ContractStage.Preparation
                     ? "待选择（[E]潜入 / [F]强攻）"
                     : FormatApproach(active.Approach);
+                string garageLine = isGarageHeist
+                    ? $"\n四阶段流程：断电/干扰安保 → 破拆车库卷帘门 → 冲破警方路障 → 安全屋交车结算"
+                    : string.Empty;
                 _activeContractText.text =
-                    $"<b>当前执行中：{active.Title}</b>  [{FormatStage(active.Stage)}]\n" +
-                    $"托管保证金：¥{active.LockedDeposit:N0} ({(active.DepositAccount == AccountType.Bank ? "银行" : "现金")})  |  方式：{approachHint}{vehicleInfo}";
+                    $"<b>当前执行中：{active.Title}</b>  [{stageLabel}]\n" +
+                    $"托管保证金：¥{active.LockedDeposit:N0} ({(active.DepositAccount == AccountType.Bank ? "银行" : "现金")})  |  方式：{approachHint}{vehicleInfo}{garageLine}";
                 bool canChooseApproach = active.Stage == ContractStage.Preparation;
                 if (_beginStealthButton != null) _beginStealthButton.interactable = canChooseApproach;
                 if (_beginAssaultButton != null) _beginAssaultButton.interactable = canChooseApproach;
@@ -380,11 +428,13 @@ namespace NeonDistrict.UI.Screens
             }
             else
             {
-                _activeContractText.text = "当前无进行中合约。可从右侧选择已解锁合约缴纳保证金接取。";
+                _activeContractText.text = "当前无进行中合约。可从右侧选择已解锁合约（含第 4 类「黑市车库劫案」）缴纳保证金接取。";
                 if (_beginStealthButton != null) _beginStealthButton.interactable = false;
                 if (_beginAssaultButton != null) _beginAssaultButton.interactable = false;
                 _abortContractButton.interactable = false;
             }
+
+            RefreshLastSettlementSummary();
 
             // Refresh contract rows
             for (int i = 0; i < _contractRows.Count; i++)
@@ -542,6 +592,13 @@ namespace NeonDistrict.UI.Screens
 
             _abortContractButton = ChineseUiStyleFactory.CreateButton("Btn_AbortActiveContract", actionsCol.transform, "中止并清算合约", () => AbortActiveContract(), ChineseUiStyleFactory.ButtonDanger, 14, 34f);
 
+            // Last settlement summary banner (Success / Abort / Vehicle Destroyed)
+            var settlementBox = ChineseUiStyleFactory.CreatePanel("LastSettlementBox", contractCol, new Color(0.05f, 0.10f, 0.16f, 0.92f), ChineseUiStyleFactory.BorderSubtle);
+            settlementBox.gameObject.AddComponent<LayoutElement>().minHeight = 40f;
+            ChineseUiStyleFactory.AddVerticalLayout(settlementBox.gameObject, 8, 2f);
+            _lastSettlementText = ChineseUiStyleFactory.CreateText("LastSettlementInfo", settlementBox, "最近合约结算摘要：暂无已完结或中止记录。", 13, ChineseUiStyleFactory.TextSecondary, TextAnchor.MiddleLeft);
+            _lastSettlementText.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
+
             // List container
             var listGo = new GameObject("ContractList", typeof(RectTransform));
             listGo.transform.SetParent(contractCol, false);
@@ -569,8 +626,8 @@ namespace NeonDistrict.UI.Screens
             {
                 var cfg = contracts[i];
                 var card = ChineseUiStyleFactory.CreatePanel($"ContractCard_{cfg.Id}", _contractListRoot, new Color(0.08f, 0.12f, 0.20f, 0.94f), ChineseUiStyleFactory.BorderSubtle);
-                card.gameObject.AddComponent<LayoutElement>().minHeight = 104f;
-                ChineseUiStyleFactory.AddVerticalLayout(card.gameObject, 10, 4f);
+                card.gameObject.AddComponent<LayoutElement>().minHeight = 92f;
+                ChineseUiStyleFactory.AddVerticalLayout(card.gameObject, 8, 3f);
 
                 var titleTxt = ChineseUiStyleFactory.CreateText("Title", card, cfg.Title, 16, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft, FontStyle.Bold);
                 titleTxt.gameObject.AddComponent<LayoutElement>().minHeight = 22f;
@@ -645,6 +702,54 @@ namespace NeonDistrict.UI.Screens
                 case FactionHostilityLevel.Unfriendly: return "冷淡";
                 case FactionHostilityLevel.Hostile: return "敌对";
                 default: return level.ToString();
+            }
+        }
+
+        private void RefreshLastSettlementSummary()
+        {
+            if (_lastSettlementText == null || _session == null) return;
+            var history = _session.Contracts.History;
+            if (history == null || history.Count == 0)
+            {
+                _lastSettlementText.text = "最近合约结算摘要：暂无已完结、放弃或载具损毁记录。";
+                _lastSettlementText.color = ChineseUiStyleFactory.TextSecondary;
+                return;
+            }
+
+            var latest = history[history.Count - 1];
+            string vehPart = !string.IsNullOrEmpty(latest.InvolvedVehicleId) ? $" · 载具[{latest.InvolvedVehicleId}]" : string.Empty;
+            if (latest.Stage == ContractStage.Completed)
+            {
+                _lastSettlementText.text =
+                    $"最近结算【成功】{latest.Title}｜退还保证金 ¥{latest.DepositRefunded:N0} · 黑钱 ¥{latest.DirtyRewardPaid:N0} · 合法奖金 ¥{latest.CleanRewardPaid:N0}{vehPart}";
+                _lastSettlementText.color = ChineseUiStyleFactory.AccentEmerald;
+            }
+            else if (latest.Stage == ContractStage.Aborted)
+            {
+                _lastSettlementText.text =
+                    $"最近结算【中途放弃】{latest.Title}｜没收保证金 ¥{latest.DepositForfeited:N0} · 退还 ¥{latest.DepositRefunded:N0}{vehPart} · 声望已清算";
+                _lastSettlementText.color = ChineseUiStyleFactory.AccentAmber;
+            }
+            else
+            {
+                _lastSettlementText.text =
+                    $"最近结算【载具损毁/失败】{latest.Title}｜没收保证金 ¥{latest.DepositForfeited:N0} · 退还 ¥{latest.DepositRefunded:N0}{vehPart} · 载具与声望已联动惩罚";
+                _lastSettlementText.color = ChineseUiStyleFactory.AccentCrimson;
+            }
+        }
+
+        private static string FormatGarageHeistStage(GarageHeistStage stage)
+        {
+            switch (stage)
+            {
+                case GarageHeistStage.PowerSabotage: return "1/4 断电/干扰安保";
+                case GarageHeistStage.BreachRollerDoor: return "2/4 破拆车库卷帘门";
+                case GarageHeistStage.BreakoutRoadblock: return "3/4 冲破警方路障";
+                case GarageHeistStage.SafehouseDelivery: return "4/4 安全屋交车结算";
+                case GarageHeistStage.Completed: return "已完成交车结算";
+                case GarageHeistStage.Aborted: return "已中途放弃";
+                case GarageHeistStage.Failed: return "目标载具损毁/失败";
+                default: return "准备中";
             }
         }
 

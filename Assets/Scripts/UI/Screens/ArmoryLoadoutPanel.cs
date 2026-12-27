@@ -47,6 +47,7 @@ namespace NeonDistrict.UI.Screens
         private Transform _weaponsRoot;
         private Transform _armorsRoot;
         private Text _headerSummaryText;
+        private Text _alertRestrictionBannerText;
         private Text _statusText;
         private Button _payCashButton;
         private Button _payBankButton;
@@ -65,6 +66,7 @@ namespace NeonDistrict.UI.Screens
         public string SelectedFactionId { get; private set; } = "street_guild";
         public AccountType SelectedPaymentAccount { get; private set; } = AccountType.Cash;
         public string StatusMessage => _statusText != null ? _statusText.text : string.Empty;
+        public string DisplayedAlertRestrictionNotice => _alertRestrictionBannerText != null ? _alertRestrictionBannerText.text : string.Empty;
         public bool LastOperationWasReplay { get; private set; }
 
         public event Action<string> OnWeaponEquipped;
@@ -137,7 +139,9 @@ namespace NeonDistrict.UI.Screens
         public Button GetWeaponAmmoButton(string weaponId) => FindWeaponRow(weaponId)?.BuyAmmoButton;
         public Button GetArmorBuyButton(string armorId) => FindArmorRow(armorId)?.BuyButton;
         public string GetWeaponStatsDisplay(string weaponId) => FindWeaponRow(weaponId)?.StatsText?.text ?? string.Empty;
+        public string GetWeaponTitleDisplay(string weaponId) => FindWeaponRow(weaponId)?.TitleText?.text ?? string.Empty;
         public string GetArmorPriceDisplay(string armorId) => FindArmorRow(armorId)?.PriceText?.text ?? string.Empty;
+        public string GetArmorTitleDisplay(string armorId) => FindArmorRow(armorId)?.TitleText?.text ?? string.Empty;
 
         public LedgerResult PurchaseWeapon(string weaponId, string idempotencyKey = null)
         {
@@ -151,6 +155,14 @@ namespace NeonDistrict.UI.Screens
             {
                 SetStatus($"[{cfg.DisplayName}] 已解锁，可直接切换配装。", ChineseUiStyleFactory.AccentAmber);
                 return LedgerResult.Failure("ALREADY_OWNED", "Weapon already owned.");
+            }
+
+            if (_session.IsStoreEquipmentRestricted(weaponId))
+            {
+                string alertName = GetCurrentAlertDisplayName();
+                SetStatus($"当前处于【{alertName}】，[{cfg.DisplayName}] 已被高警戒临时限购，无法购买。", ChineseUiStyleFactory.AccentCrimson);
+                Refresh();
+                return LedgerResult.Failure(GameDomainSession.StoreEquipmentRestrictedError, "High alert temporary restriction.");
             }
 
             long price = GetAdjustedWeaponPrice(weaponId);
@@ -259,6 +271,14 @@ namespace NeonDistrict.UI.Screens
                 return LedgerResult.Failure(LedgerErrors.InvalidAmount, "Unknown armor item.");
             }
 
+            if (_session.IsStoreEquipmentRestricted(armorId))
+            {
+                string alertName = GetCurrentAlertDisplayName();
+                SetStatus($"当前处于【{alertName}】，[{cfg.DisplayName}] 已被高警戒临时限购，无法购买。", ChineseUiStyleFactory.AccentCrimson);
+                Refresh();
+                return LedgerResult.Failure(GameDomainSession.StoreEquipmentRestrictedError, "High alert temporary restriction.");
+            }
+
             long price = GetAdjustedArmorPrice(armorId);
             string key = string.IsNullOrWhiteSpace(idempotencyKey)
                 ? ResolveBurstIdempotencyKey($"buy_armor:{armorId}:{_session.Combat.Armor}:{SelectedFactionId}")
@@ -307,6 +327,25 @@ namespace NeonDistrict.UI.Screens
             _headerSummaryText.text =
                 $"生命 {_session.Combat.Health}/{_session.Combat.MaxHealth}  |  护甲 {_session.Combat.Armor}/{_session.Combat.MaxArmor}  |  当前装备：{activeWpnLabel}  |  现金 ¥{acc.Cash:N0} · 银行 ¥{acc.Bank:N0} · 黑钱 ¥{acc.Dirty:N0}";
 
+            var alertState = _session.GetCityAlertState();
+            string alertName = GetCurrentAlertDisplayName();
+            if (_alertRestrictionBannerText != null)
+            {
+                bool hasRestrictions = alertState != null && alertState.RestrictedItemIds != null && alertState.RestrictedItemIds.Count > 0;
+                if (hasRestrictions)
+                {
+                    _alertRestrictionBannerText.text =
+                        $"街区警戒：【{alertName}】 — 高警戒临时限购已生效，部分高危武器/重甲暂时禁止正规渠道购置。";
+                    _alertRestrictionBannerText.color = ChineseUiStyleFactory.AccentCrimson;
+                }
+                else
+                {
+                    _alertRestrictionBannerText.text =
+                        $"街区警戒：【{alertName}】 — 正规军械渠道全品类开放供应。";
+                    _alertRestrictionBannerText.color = ChineseUiStyleFactory.AccentEmerald;
+                }
+            }
+
             UpdateToggleVisual(_payCashButton, SelectedPaymentAccount == AccountType.Cash);
             UpdateToggleVisual(_payBankButton, SelectedPaymentAccount == AccountType.Bank);
             UpdateToggleVisual(_payDirtyButton, SelectedPaymentAccount == AccountType.Dirty);
@@ -338,13 +377,20 @@ namespace NeonDistrict.UI.Screens
 
                 bool owned = TryFindWeaponSlot(cfg.Id, out var slot);
                 bool isEquipped = owned && _session.Combat.ActiveSlot == slot.SlotIndex;
+                bool restricted = _session.IsStoreEquipmentRestricted(cfg.Id);
                 long adjPrice = GetAdjustedWeaponPrice(cfg.Id);
                 long adjAmmo = GetAdjustedAmmoPrice(cfg.Id);
 
-                string tag = isEquipped ? " <color=#10B981>[当前装备]</color>" : (owned ? " <color=#22D3EE>[已拥有]</color>" : " <color=#94A3B8>[未解锁]</color>");
+                string tag = isEquipped ? " <color=#10B981>[当前装备]</color>"
+                    : (owned ? " <color=#22D3EE>[已拥有]</color>"
+                    : (restricted ? " <color=#EF4444>[高警戒临时限购]</color>" : " <color=#94A3B8>[未解锁]</color>"));
                 row.TitleText.text = $"<b>{cfg.DisplayName}</b> ({FormatWeaponType(cfg.WeaponType)}){tag}";
 
-                if (cfg.MagazineSize > 0)
+                if (!owned && restricted)
+                {
+                    row.StatsText.text = $"<color=#EF4444>高警戒临时限购</color> · 当前【{alertName}】暂停供应 | 现价 ¥{adjPrice:N0}";
+                }
+                else if (cfg.MagazineSize > 0)
                 {
                     string ammoInfo = owned ? $"弹匣 {slot.MagazineAmmo}/{slot.MagazineSize} · 备弹 {slot.ReserveAmmo}/{slot.MaxReserveAmmo}" : $"弹匣容量 {cfg.MagazineSize}";
                     row.StatsText.text = $"伤害 {cfg.Damage} | 射速 {cfg.FireRate:F1} | {ammoInfo} | 现价 ¥{adjPrice:N0} (弹匣 ¥{adjAmmo:N0})";
@@ -355,7 +401,8 @@ namespace NeonDistrict.UI.Screens
                 }
 
                 row.BuyButton.gameObject.SetActive(!owned);
-                row.BuyButton.interactable = !owned;
+                row.BuyButton.interactable = !owned && !restricted;
+                SetButtonLabel(row.BuyButton, restricted ? "高警戒临时限购" : "购买解锁");
 
                 row.EquipButton.gameObject.SetActive(owned);
                 row.EquipButton.interactable = owned && !isEquipped;
@@ -374,10 +421,15 @@ namespace NeonDistrict.UI.Screens
             {
                 var row = _armorRows[i];
                 if (!_session.Catalog.TryGetArmorItem(row.ArmorId, out var cfg)) continue;
+                bool restricted = _session.IsStoreEquipmentRestricted(cfg.Id);
                 long adjPrice = GetAdjustedArmorPrice(cfg.Id);
-                row.TitleText.text = $"<b>{cfg.DisplayName}</b>  (恢复护甲 +{cfg.ArmorRestore})";
-                row.PriceText.text = $"现价 ¥{adjPrice:N0}  (基准 ¥{cfg.Price:N0})";
-                row.BuyButton.interactable = _session.Combat.Armor < _session.Combat.MaxArmor;
+                string restrictTag = restricted ? " <color=#EF4444>[高警戒临时限购]</color>" : string.Empty;
+                row.TitleText.text = $"<b>{cfg.DisplayName}</b>  (恢复护甲 +{cfg.ArmorRestore}){restrictTag}";
+                row.PriceText.text = restricted
+                    ? $"<color=#EF4444>高警戒临时限购（当前【{alertName}】暂停供应）</color>"
+                    : $"现价 ¥{adjPrice:N0}  (基准 ¥{cfg.Price:N0})";
+                row.BuyButton.interactable = !restricted && _session.Combat.Armor < _session.Combat.MaxArmor;
+                SetButtonLabel(row.BuyButton, restricted ? "高警戒临时限购" : "购买护甲");
             }
         }
 
@@ -421,6 +473,9 @@ namespace NeonDistrict.UI.Screens
 
             _headerSummaryText = ChineseUiStyleFactory.CreateText("HeaderSummary", modal, string.Empty, 15, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft);
             _headerSummaryText.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
+
+            _alertRestrictionBannerText = ChineseUiStyleFactory.CreateText("AlertRestrictionBanner", modal, string.Empty, 13, ChineseUiStyleFactory.AccentEmerald, TextAnchor.MiddleLeft, FontStyle.Bold);
+            _alertRestrictionBannerText.gameObject.AddComponent<LayoutElement>().minHeight = 20f;
 
             var body = new GameObject("Body", typeof(RectTransform), typeof(HorizontalLayoutGroup));
             body.transform.SetParent(modal, false);
@@ -620,6 +675,23 @@ namespace NeonDistrict.UI.Screens
             _lastRequestTime = now;
             _lastRequestKey = $"ui_armory_{_requestSeq}_{signature}";
             return _lastRequestKey;
+        }
+
+        private string GetCurrentAlertDisplayName()
+        {
+            if (_session == null) return "低警戒";
+            var alert = _session.GetCityAlertState();
+            if (alert != null && !string.IsNullOrWhiteSpace(alert.DisplayName))
+            {
+                return alert.DisplayName;
+            }
+            switch (alert != null ? alert.Level : CityAlertLevel.Low)
+            {
+                case CityAlertLevel.Medium: return "中警戒";
+                case CityAlertLevel.High: return "高警戒";
+                case CityAlertLevel.Lockdown: return "戒严";
+                default: return "低警戒";
+            }
         }
 
         private void SetStatus(string msg, Color color)

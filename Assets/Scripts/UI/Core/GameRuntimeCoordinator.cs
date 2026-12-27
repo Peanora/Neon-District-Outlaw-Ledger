@@ -36,6 +36,10 @@ namespace NeonDistrict.UI.Core
         private string _saveDirectory;
         private bool _initialized;
         private bool _isSettlingPlayerDefeat;
+        private CityAlertLevel _lastSyncedAlertLevel = CityAlertLevel.Low;
+        private int _lastSyncedRoadblockCount = -1;
+        private bool _suppressAmbientPatrolAfterClear;
+        private int _wantedCrimeSeq;
 
         public static GameRuntimeCoordinator Instance { get; private set; }
 
@@ -52,6 +56,8 @@ namespace NeonDistrict.UI.Core
         public CityPedestrianManager PedestrianManager { get; private set; }
         public WeaponCombatController WeaponCombat { get; private set; }
         public WantedPursuitDirector WantedDirector { get; private set; }
+        public CityRoadblockDirector RoadblockDirector { get; private set; }
+        public DynamicWeatherLightingController WeatherController { get; private set; }
         public ContractWorldOrchestrator ContractOrchestrator { get; private set; }
         public IReadOnlyList<InteractableTerminalTrigger> WorldTerminals => _worldTerminals;
 
@@ -63,6 +69,17 @@ namespace NeonDistrict.UI.Core
         public F9AuditInspectorPanel F9Panel { get; private set; }
 
         public event Action<GameDomainSession> OnSessionRebound;
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void ResetStaticStateForDomainReloadDisabled()
+        {
+            if (_sceneHookRegistered)
+            {
+                SceneManager.sceneLoaded -= OnSceneLoaded;
+                _sceneHookRegistered = false;
+            }
+            Instance = null;
+        }
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         public static void EnsureCoordinatedOnAfterSceneLoad()
@@ -367,7 +384,20 @@ namespace NeonDistrict.UI.Core
                 Bootstrap.Catalog,
                 Bootstrap.AudioController);
 
-            ContractOrchestrator = _systemsRoot.AddComponent<ContractWorldOrchestrator>();
+            WeatherController = Bootstrap.WeatherController
+                ?? DynamicWeatherLightingController.Instance
+                ?? FindFirstObjectByType<DynamicWeatherLightingController>();
+            if (WeatherController != null && ConfigCatalog != null)
+            {
+                ConfigCatalog.TryGetWeatherPreset(WeatherMode.ClearDusk, out var duskPreset);
+                ConfigCatalog.TryGetWeatherPreset(WeatherMode.NeonRainyNight, out var nightPreset);
+                WeatherController.ApplyWeatherPresets(duskPreset, nightPreset);
+            }
+
+            RoadblockDirector = Bootstrap.RoadblockDirector ?? _systemsRoot.AddComponent<CityRoadblockDirector>();
+            RoadblockDirector.Initialize(Bootstrap.Catalog, Bootstrap.AudioController, WantedDirector);
+
+            ContractOrchestrator = Bootstrap.ContractOrchestrator ?? _systemsRoot.AddComponent<ContractWorldOrchestrator>();
             ContractOrchestrator.Initialize(
                 Session.Contracts,
                 ConfigCatalog,
@@ -376,7 +406,12 @@ namespace NeonDistrict.UI.Core
                 Bootstrap.PlayerRig,
                 Bootstrap.Catalog,
                 Bootstrap.FocusState,
-                Bootstrap.AudioController);
+                Bootstrap.AudioController,
+                RoadblockDirector,
+                VehicleMount);
+
+            SyncCityAlertToWorld(force: true);
+            SyncWeatherFromSession(immediate: true);
 
             _worldTerminals.Clear();
             var spawnedTerminals = InteractableTerminalTrigger.SpawnDefaultWorldTerminals(
@@ -421,7 +456,11 @@ namespace NeonDistrict.UI.Core
                 .AddComponent<F9AuditInspectorPanel>();
             F9Panel.Initialize(canvasRoot, Session, UiController);
 
-            UiController.GameplayHud?.BindRuntimeContext(Bootstrap.PlayerRig, Bootstrap.WorldResult, Session.Ledger);
+            UiController.GameplayHud?.BindRuntimeContext(Bootstrap.PlayerRig, Bootstrap.WorldResult, Session.Ledger, Session);
+            if (Session != null)
+            {
+                UiController.SyncWeatherVisuals(Session.GetWeatherLightingState().Mode);
+            }
         }
 
         private void WireCrossSystemEvents()
@@ -442,6 +481,7 @@ namespace NeonDistrict.UI.Core
                     UiController.PauseMenu.OnLoadSlotRequested += HandleLoadSlotRequested;
                 }
                 UiController.OnScreenStateChanged += HandleScreenStateChanged;
+                UiController.OnWeatherModeChanged += HandleWeatherModeChangedFromUi;
             }
 
             if (TacticalPanel != null)
@@ -449,6 +489,7 @@ namespace NeonDistrict.UI.Core
                 TacticalPanel.OnContractAccepted += HandleContractAcceptedFromUi;
                 TacticalPanel.OnContractExecutionStarted += HandleContractExecutionStartedFromUi;
                 TacticalPanel.OnContractAborted += HandleContractAbortedFromUi;
+                TacticalPanel.OnContractFailed += HandleContractAbortedFromUi;
             }
 
             if (WeaponCombat != null)
@@ -457,13 +498,20 @@ namespace NeonDistrict.UI.Core
                 WeaponCombat.OnPlayerRespawned += HandlePlayerRespawned;
             }
 
+            if (WantedDirector != null)
+            {
+                WantedDirector.OnWantedLevelChanged += HandleWantedLevelChanged;
+            }
+
             if (GaragePanel != null)
             {
                 GaragePanel.OnVehiclePurchased += _ => SyncVehiclesAndRefresh();
                 GaragePanel.OnVehicleRepaired += _ => SyncVehiclesAndRefresh();
                 GaragePanel.OnVehicleRedeemed += _ => SyncVehiclesAndRefresh();
+                GaragePanel.OnVehicleUpgraded += _ => SyncVehiclesAndRefresh();
                 GaragePanel.OnVehicleDeployed += HandleVehicleDeployedFromUi;
                 GaragePanel.OnVehicleParked += _ => SyncVehiclesAndRefresh();
+                GaragePanel.OnSafehouseRestWeatherSwitched += HandleSafehouseRestWeatherSwitched;
             }
 
             if (ArmoryPanel != null)
@@ -487,6 +535,96 @@ namespace NeonDistrict.UI.Core
 
         private void HandleSaveSlotRequested(int slotIndex) => SaveToSlot(slotIndex);
         private void HandleLoadSlotRequested(int slotIndex) => LoadFromSlot(slotIndex);
+
+        private void HandleWeatherModeChangedFromUi(WeatherMode mode)
+        {
+            if (Session != null && Session.GetWeatherLightingState().Mode != mode)
+            {
+                Session.SetWeatherLightingState(mode, reason: "UiWeatherSwitch");
+            }
+            F9Panel?.Refresh();
+            SyncHudSnapshot();
+        }
+
+        private void HandleSafehouseRestWeatherSwitched(WeatherMode mode)
+        {
+            UiController?.SyncWeatherVisuals(mode);
+            F9Panel?.Refresh();
+            SyncHudSnapshot();
+        }
+
+        private void HandleWantedLevelChanged(int oldLevel, int newLevel, string reason)
+        {
+            if (Session == null) return;
+
+            if (newLevel <= 0 && oldLevel > 0)
+            {
+                _suppressAmbientPatrolAfterClear = true;
+                WantedDirector?.ApplyCityAlert(CityAlertLevel.Low, 1.0f);
+                RefreshAllPanels();
+                return;
+            }
+
+            if (newLevel <= oldLevel) return;
+
+            bool wasSuppressed = _suppressAmbientPatrolAfterClear;
+            _suppressAmbientPatrolAfterClear = false;
+            _wantedCrimeSeq++;
+            int weight = Math.Max(1, newLevel - oldLevel);
+            Session.RecordCrimeEvent(weight, newLevel, $"coord_wanted_{_wantedCrimeSeq}_{newLevel}");
+            SyncCityAlertToWorld(force: false);
+            if (wasSuppressed && WantedDirector != null)
+            {
+                var alertState = Session.GetCityAlertState();
+                if (alertState != null)
+                {
+                    WantedDirector.ApplyCityAlert(alertState.Level, (float)alertState.PatrolDensityMultiplier);
+                }
+            }
+            RefreshAllPanels();
+        }
+
+        public void SyncCityAlertToWorld(bool force = false)
+        {
+            if (Session == null || RoadblockDirector == null) return;
+
+            var alertState = Session.GetCityAlertState();
+            if (alertState == null) return;
+
+            bool heistOwnsRoadblocks = ContractOrchestrator != null
+                && ContractOrchestrator.IsGarageHeistActive
+                && ContractOrchestrator.CurrentGarageHeistStage == GarageHeistStage.BreakoutRoadblock;
+            if (heistOwnsRoadblocks && !force)
+            {
+                return;
+            }
+
+            if (force || alertState.Level != _lastSyncedAlertLevel || alertState.RoadblockCount != _lastSyncedRoadblockCount)
+            {
+                _suppressAmbientPatrolAfterClear = false;
+                _lastSyncedAlertLevel = alertState.Level;
+                _lastSyncedRoadblockCount = alertState.RoadblockCount;
+                RoadblockDirector.ApplyAlertState(alertState);
+            }
+        }
+
+        public void SyncWeatherFromSession(bool immediate = false)
+        {
+            if (Session == null) return;
+            WeatherMode mode = Session.GetWeatherLightingState().Mode;
+            if (WeatherController != null)
+            {
+                if (immediate)
+                {
+                    WeatherController.SetWeather(mode, transitionDurationSeconds: 0f, immediate: true);
+                }
+                else
+                {
+                    WeatherController.SetWeather(mode);
+                }
+            }
+            UiController?.SyncWeatherVisuals(mode);
+        }
 
         private void HandleScreenStateChanged(UiScreenState prev, UiScreenState next)
         {
@@ -702,6 +840,7 @@ namespace NeonDistrict.UI.Core
 
         private void ResetTransientWorldActors()
         {
+            _suppressAmbientPatrolAfterClear = false;
             if (VehicleMount != null && VehicleMount.IsMounted)
             {
                 VehicleMount.DismountCurrentVehicle();
@@ -737,6 +876,7 @@ namespace NeonDistrict.UI.Core
                 Bootstrap.PlayerRig,
                 Bootstrap.Catalog,
                 Bootstrap.AudioController);
+            RoadblockDirector?.Initialize(Bootstrap.Catalog, Bootstrap.AudioController, WantedDirector);
             ContractOrchestrator?.Initialize(
                 Session.Contracts,
                 ConfigCatalog,
@@ -745,7 +885,9 @@ namespace NeonDistrict.UI.Core
                 Bootstrap.PlayerRig,
                 Bootstrap.Catalog,
                 Bootstrap.FocusState,
-                Bootstrap.AudioController);
+                Bootstrap.AudioController,
+                RoadblockDirector,
+                VehicleMount);
 
             if (ContractOrchestrator != null && ContractOrchestrator.HasActiveWorldContract)
             {
@@ -764,7 +906,10 @@ namespace NeonDistrict.UI.Core
             ArmoryPanel?.BindSession(Session);
             BankPanel?.BindSession(Session);
             F9Panel?.BindSession(Session);
-            UiController?.GameplayHud?.BindRuntimeContext(Bootstrap.PlayerRig, Bootstrap.WorldResult, Session.Ledger);
+            UiController?.GameplayHud?.BindRuntimeContext(Bootstrap.PlayerRig, Bootstrap.WorldResult, Session.Ledger, Session);
+
+            SyncCityAlertToWorld(force: true);
+            SyncWeatherFromSession(immediate: true);
 
             OnSessionRebound?.Invoke(Session);
         }
@@ -772,6 +917,7 @@ namespace NeonDistrict.UI.Core
         private void Update()
         {
             if (!_initialized || Session == null || UiController == null) return;
+            SyncCityAlertToWorld(force: false);
             if (UiController.CurrentState == UiScreenState.GameplayHud)
             {
                 SyncHudSnapshot();
@@ -811,8 +957,14 @@ namespace NeonDistrict.UI.Core
             _hudSnapshot.HasActiveContract = activeContract != null;
             if (activeContract != null)
             {
+                bool isGarageHeist = activeContract.GarageHeistStage != GarageHeistStage.None ||
+                    string.Equals(activeContract.ContractId, ContractStateMachine.GarageHeistContractId, StringComparison.Ordinal);
+                _hudSnapshot.IsGarageHeistActive = isGarageHeist;
+                _hudSnapshot.GarageHeistStage = activeContract.GarageHeistStage;
                 _hudSnapshot.ContractTitle = activeContract.Title;
-                _hudSnapshot.ContractStageLabel = FormatContractStage(activeContract.Stage);
+                _hudSnapshot.ContractStageLabel = isGarageHeist
+                    ? FormatGarageHeistStage(activeContract.GarageHeistStage)
+                    : FormatContractStage(activeContract.Stage);
                 _hudSnapshot.ContractObjective = ContractOrchestrator != null && ContractOrchestrator.CurrentObjective != null
                     ? ContractOrchestrator.CurrentObjective.LabelZh
                     : (ContractOrchestrator != null ? ContractOrchestrator.LastStatusMessage : string.Empty);
@@ -820,10 +972,31 @@ namespace NeonDistrict.UI.Core
             }
             else
             {
+                _hudSnapshot.IsGarageHeistActive = false;
+                _hudSnapshot.GarageHeistStage = GarageHeistStage.None;
                 _hudSnapshot.ContractTitle = string.Empty;
                 _hudSnapshot.ContractStageLabel = string.Empty;
                 _hudSnapshot.ContractObjective = string.Empty;
                 _hudSnapshot.ContractRemainingSeconds = 0f;
+            }
+
+            var alertState = Session.GetCityAlertState();
+            if (alertState != null)
+            {
+                _hudSnapshot.CityAlertLevel = alertState.Level;
+                _hudSnapshot.CityAlertDisplayName = alertState.DisplayName;
+                _hudSnapshot.BlackMarketFeeSurcharge = alertState.BlackMarketFeeSurcharge;
+                _hudSnapshot.RoadblockCount = RoadblockDirector != null
+                    ? Math.Max(alertState.RoadblockCount, RoadblockDirector.ActiveRoadblockCount)
+                    : alertState.RoadblockCount;
+            }
+            _hudSnapshot.EffectiveBlackMarketFeeRate = Session.GetEffectiveBlackMarketFeeRate("safehouse_terminal");
+
+            var weatherState = Session.GetWeatherLightingState();
+            if (weatherState != null)
+            {
+                _hudSnapshot.CurrentWeatherMode = weatherState.Mode;
+                _hudSnapshot.WeatherDisplayName = FormatWeatherMode(weatherState.Mode);
             }
 
             bool isDriving = VehicleMount != null && VehicleMount.IsMounted;
@@ -978,6 +1151,26 @@ namespace NeonDistrict.UI.Core
             }
         }
 
+        private static string FormatGarageHeistStage(GarageHeistStage stage)
+        {
+            switch (stage)
+            {
+                case GarageHeistStage.PowerSabotage: return "1. 断电/干扰安保";
+                case GarageHeistStage.BreachRollerDoor: return "2. 破拆车库卷帘门";
+                case GarageHeistStage.BreakoutRoadblock: return "3. 驾车冲破警方路障";
+                case GarageHeistStage.SafehouseDelivery: return "4. 安全屋交车结算";
+                case GarageHeistStage.Completed: return "已完成";
+                case GarageHeistStage.Aborted: return "已放弃";
+                case GarageHeistStage.Failed: return "目标载具损毁";
+                default: return "待命";
+            }
+        }
+
+        private static string FormatWeatherMode(WeatherMode mode)
+        {
+            return mode == WeatherMode.NeonRainyNight ? "霓虹雨夜" : "晴朗黄昏";
+        }
+
         private static string ResolveSaveDirectory(string explicitDirectory)
         {
             if (!string.IsNullOrWhiteSpace(explicitDirectory))
@@ -1019,6 +1212,7 @@ namespace NeonDistrict.UI.Core
                     UiController.PauseMenu.OnLoadSlotRequested -= HandleLoadSlotRequested;
                 }
                 UiController.OnScreenStateChanged -= HandleScreenStateChanged;
+                UiController.OnWeatherModeChanged -= HandleWeatherModeChangedFromUi;
             }
 
             if (TacticalPanel != null)
@@ -1026,12 +1220,23 @@ namespace NeonDistrict.UI.Core
                 TacticalPanel.OnContractAccepted -= HandleContractAcceptedFromUi;
                 TacticalPanel.OnContractExecutionStarted -= HandleContractExecutionStartedFromUi;
                 TacticalPanel.OnContractAborted -= HandleContractAbortedFromUi;
+                TacticalPanel.OnContractFailed -= HandleContractAbortedFromUi;
             }
 
             if (WeaponCombat != null)
             {
                 WeaponCombat.OnPlayerDefeated -= HandlePlayerDefeated;
                 WeaponCombat.OnPlayerRespawned -= HandlePlayerRespawned;
+            }
+
+            if (WantedDirector != null)
+            {
+                WantedDirector.OnWantedLevelChanged -= HandleWantedLevelChanged;
+            }
+
+            if (GaragePanel != null)
+            {
+                GaragePanel.OnSafehouseRestWeatherSwitched -= HandleSafehouseRestWeatherSwitched;
             }
 
             if (Instance == this)

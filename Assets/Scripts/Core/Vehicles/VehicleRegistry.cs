@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using NeonDistrict.Core.Config;
 using NeonDistrict.Core.Economy;
 using NeonDistrict.Core.Events;
@@ -21,6 +22,50 @@ namespace NeonDistrict.Core.Vehicles
         public const string InsufficientReputation = "INSUFFICIENT_REPUTATION";
         public const string PaymentFailed = "PAYMENT_FAILED";
         public const string InvalidIdempotencyKey = "INVALID_IDEMPOTENCY_KEY";
+        public const string UnknownUpgrade = "UNKNOWN_VEHICLE_UPGRADE";
+        public const string UpgradeAlreadyPurchased = "VEHICLE_UPGRADE_ALREADY_PURCHASED";
+    }
+
+    public sealed class VehicleUpgradeAndInsuranceState
+    {
+        public bool HasArmorReinforcement { get; set; }
+        public bool HasNitroExpansion { get; set; }
+        public bool HasVehicleInsurance { get; set; }
+        public int ArmorUpgradeLevel { get; set; }
+        public int NitroUpgradeLevel { get; set; }
+        public int InsuranceClaimsUsed { get; set; }
+        public long TotalInsuranceSaved { get; set; }
+        public double BonusNitroCapacity { get; set; }
+
+        public bool HasUpgrade(VehicleUpgradeType upgradeType)
+        {
+            switch (upgradeType)
+            {
+                case VehicleUpgradeType.ArmorReinforcement:
+                    return HasArmorReinforcement;
+                case VehicleUpgradeType.NitroExpansion:
+                    return HasNitroExpansion;
+                case VehicleUpgradeType.VehicleInsurance:
+                    return HasVehicleInsurance;
+                default:
+                    return false;
+            }
+        }
+
+        public VehicleUpgradeAndInsuranceState Clone()
+        {
+            return new VehicleUpgradeAndInsuranceState
+            {
+                HasArmorReinforcement = HasArmorReinforcement,
+                HasNitroExpansion = HasNitroExpansion,
+                HasVehicleInsurance = HasVehicleInsurance,
+                ArmorUpgradeLevel = ArmorUpgradeLevel,
+                NitroUpgradeLevel = NitroUpgradeLevel,
+                InsuranceClaimsUsed = InsuranceClaimsUsed,
+                TotalInsuranceSaved = TotalInsuranceSaved,
+                BonusNitroCapacity = BonusNitroCapacity
+            };
+        }
     }
 
     public sealed class VehicleRecord
@@ -31,10 +76,17 @@ namespace NeonDistrict.Core.Vehicles
         public VehicleState State { get; internal set; }
         public int Durability { get; internal set; }
         public int MaxDurability { get; internal set; }
+        public double NitroCapacity { get; internal set; }
         public long PurchasePrice { get; internal set; }
         public long RepairCostBase { get; internal set; }
         public long ImpoundFine { get; internal set; }
         public bool IsSpawnedInScene { get; internal set; }
+        public VehicleUpgradeAndInsuranceState Upgrades { get; internal set; }
+
+        public VehicleRecord()
+        {
+            Upgrades = new VehicleUpgradeAndInsuranceState();
+        }
 
         public bool CanDrive
         {
@@ -55,10 +107,12 @@ namespace NeonDistrict.Core.Vehicles
                 State = State,
                 Durability = Durability,
                 MaxDurability = MaxDurability,
+                NitroCapacity = NitroCapacity,
                 PurchasePrice = PurchasePrice,
                 RepairCostBase = RepairCostBase,
                 ImpoundFine = ImpoundFine,
-                IsSpawnedInScene = IsSpawnedInScene
+                IsSpawnedInScene = IsSpawnedInScene,
+                Upgrades = Upgrades != null ? Upgrades.Clone() : new VehicleUpgradeAndInsuranceState()
             };
         }
     }
@@ -71,8 +125,17 @@ namespace NeonDistrict.Core.Vehicles
         public string ErrorMessage { get; set; }
         public VehicleRecord Vehicle { get; set; }
         public LedgerResult LedgerResult { get; set; }
+        public long GrossCost { get; set; }
+        public long InsuranceClaimDiscount { get; set; }
+        public long NetPaid { get; set; }
 
-        public static VehicleOperationResult Success(VehicleRecord vehicle, LedgerResult ledgerResult = null, bool isReplay = false)
+        public static VehicleOperationResult Success(
+            VehicleRecord vehicle,
+            LedgerResult ledgerResult = null,
+            bool isReplay = false,
+            long grossCost = 0,
+            long insuranceClaimDiscount = 0,
+            long netPaid = 0)
         {
             return new VehicleOperationResult
             {
@@ -81,7 +144,10 @@ namespace NeonDistrict.Core.Vehicles
                 ErrorCode = VehicleErrors.None,
                 ErrorMessage = string.Empty,
                 Vehicle = vehicle != null ? vehicle.Clone() : null,
-                LedgerResult = ledgerResult
+                LedgerResult = ledgerResult,
+                GrossCost = grossCost,
+                InsuranceClaimDiscount = insuranceClaimDiscount,
+                NetPaid = netPaid
             };
         }
 
@@ -94,7 +160,10 @@ namespace NeonDistrict.Core.Vehicles
                 ErrorCode = errorCode ?? string.Empty,
                 ErrorMessage = message ?? string.Empty,
                 Vehicle = null,
-                LedgerResult = ledgerResult
+                LedgerResult = ledgerResult,
+                GrossCost = 0,
+                InsuranceClaimDiscount = 0,
+                NetPaid = 0
             };
         }
     }
@@ -167,6 +236,31 @@ namespace NeonDistrict.Core.Vehicles
             return list.AsReadOnly();
         }
 
+        public bool TryGetUpgradeAndInsuranceState(string vehicleId, out VehicleUpgradeAndInsuranceState state)
+        {
+            VehicleRecord internalRec;
+            if (!string.IsNullOrEmpty(vehicleId) && _ownedVehicles.TryGetValue(vehicleId, out internalRec))
+            {
+                state = internalRec.Upgrades != null
+                    ? internalRec.Upgrades.Clone()
+                    : new VehicleUpgradeAndInsuranceState();
+                return true;
+            }
+
+            state = null;
+            return false;
+        }
+
+        public VehicleUpgradeAndInsuranceState GetUpgradeAndInsuranceState(string vehicleId)
+        {
+            VehicleUpgradeAndInsuranceState state;
+            if (!TryGetUpgradeAndInsuranceState(vehicleId, out state))
+            {
+                throw new KeyNotFoundException("Vehicle not owned: " + vehicleId);
+            }
+            return state;
+        }
+
         public bool CanDrive(string vehicleId)
         {
             VehicleRecord rec;
@@ -206,10 +300,12 @@ namespace NeonDistrict.Core.Vehicles
                 State = initialState,
                 Durability = durability,
                 MaxDurability = cfg.MaxDurability,
+                NitroCapacity = cfg.NitroCapacity,
                 PurchasePrice = cfg.Price,
                 RepairCostBase = cfg.RepairCostBase,
                 ImpoundFine = cfg.ImpoundFine,
-                IsSpawnedInScene = initialState == VehicleState.StreetInUse
+                IsSpawnedInScene = initialState == VehicleState.StreetInUse,
+                Upgrades = new VehicleUpgradeAndInsuranceState()
             };
 
             _ownedVehicles[cfg.Id] = rec;
@@ -271,17 +367,98 @@ namespace NeonDistrict.Core.Vehicles
                 State = VehicleState.GarageParked,
                 Durability = cfg.MaxDurability,
                 MaxDurability = cfg.MaxDurability,
+                NitroCapacity = cfg.NitroCapacity,
                 PurchasePrice = effectivePrice,
                 RepairCostBase = cfg.RepairCostBase,
                 ImpoundFine = cfg.ImpoundFine,
-                IsSpawnedInScene = false
+                IsSpawnedInScene = false,
+                Upgrades = new VehicleUpgradeAndInsuranceState()
             };
 
             _ownedVehicles[cfg.Id] = rec;
             _soldVehicleIds.Remove(cfg.Id);
             LogVehicleEvent(cfg.Id, "None", VehicleState.GarageParked.ToString(), "Purchase", rec.Durability, idempotencyKey);
 
-            var result = VehicleOperationResult.Success(rec, payRes);
+            var result = VehicleOperationResult.Success(rec, payRes, false, effectivePrice, 0, effectivePrice);
+            _idempotentOps[idempotencyKey] = result;
+            return result;
+        }
+
+        public VehicleOperationResult PurchaseUpgrade(
+            string vehicleId,
+            VehicleUpgradeType upgradeType,
+            AccountType paymentAccount,
+            string idempotencyKey)
+        {
+            VehicleOperationResult replay;
+            if (!TryCheckIdempotency(idempotencyKey, out replay))
+            {
+                return replay;
+            }
+
+            VehicleRecord rec;
+            if (!_ownedVehicles.TryGetValue(vehicleId ?? string.Empty, out rec))
+            {
+                return VehicleOperationResult.Failure(VehicleErrors.NotOwned, "Vehicle not owned: " + vehicleId);
+            }
+
+            VehicleUpgradeConfig upgradeCfg;
+            if (!_catalog.TryGetVehicleUpgradeByType(upgradeType, out upgradeCfg))
+            {
+                return VehicleOperationResult.Failure(
+                    VehicleErrors.UnknownUpgrade,
+                    "Unknown vehicle upgrade type: " + upgradeType);
+            }
+
+            if (rec.Upgrades == null)
+            {
+                rec.Upgrades = new VehicleUpgradeAndInsuranceState();
+            }
+
+            if (rec.Upgrades.HasUpgrade(upgradeType))
+            {
+                return VehicleOperationResult.Failure(
+                    VehicleErrors.UpgradeAlreadyPurchased,
+                    "Vehicle already has upgrade " + upgradeType + ": " + rec.VehicleId);
+            }
+
+            if (paymentAccount == AccountType.Dirty)
+            {
+                return VehicleOperationResult.Failure(
+                    LedgerErrors.DirtyMoneyForbidden,
+                    "Dirty money cannot be used to purchase vehicle upgrades or insurance.");
+            }
+            if (paymentAccount != AccountType.Cash && paymentAccount != AccountType.Bank)
+            {
+                return VehicleOperationResult.Failure(
+                    LedgerErrors.InvalidAccount,
+                    "Vehicle upgrades and insurance must be paid from Cash or Bank.");
+            }
+
+            long cost = upgradeCfg.Cost;
+            TransactionPurpose purpose = upgradeType == VehicleUpgradeType.VehicleInsurance
+                ? TransactionPurpose.VehicleInsurancePremium
+                : TransactionPurpose.VehicleUpgrade;
+
+            LedgerResult payRes = null;
+            if (cost > 0)
+            {
+                payRes = _ledger.RecordExpense(
+                    paymentAccount,
+                    cost,
+                    purpose,
+                    idempotencyKey,
+                    "Purchase " + upgradeCfg.Id + " for " + rec.VehicleId);
+                if (!payRes.Ok)
+                {
+                    return VehicleOperationResult.Failure(payRes.ErrorCode, payRes.ErrorMessage, payRes);
+                }
+            }
+
+            ApplyUpgradeEffects(rec, upgradeCfg, _catalog);
+            LogVehicleUpgradePurchasedEvent(rec, upgradeCfg, paymentAccount, cost, idempotencyKey);
+
+            var result = VehicleOperationResult.Success(rec, payRes, false, cost, 0, cost);
             _idempotentOps[idempotencyKey] = result;
             return result;
         }
@@ -478,19 +655,27 @@ namespace NeonDistrict.Core.Vehicles
                     "Cannot repair an impounded vehicle before redeeming it.");
             }
 
-            long repairCost = CalculateRepairCost(rec);
+            long grossCost = CalculateRepairCost(rec);
+            long insuranceClaimDiscount = CalculateInsuranceClaimDiscount(rec, grossCost, true);
+            long netPaid = grossCost - insuranceClaimDiscount;
+
             LedgerResult payRes = null;
-            if (repairCost > 0)
+            if (grossCost > 0)
             {
-                payRes = _ledger.RecordExpense(
+                VehicleOperationResult paymentFailure;
+                if (!TrySettleInsuredExpense(
+                    rec,
                     paymentAccount,
-                    repairCost,
+                    grossCost,
+                    insuranceClaimDiscount,
                     TransactionPurpose.VehicleRepair,
                     idempotencyKey,
-                    "Repair vehicle " + rec.VehicleId);
-                if (!payRes.Ok)
+                    "Repair vehicle " + rec.VehicleId,
+                    "Repair",
+                    out payRes,
+                    out paymentFailure))
                 {
-                    return VehicleOperationResult.Failure(payRes.ErrorCode, payRes.ErrorMessage, payRes);
+                    return paymentFailure;
                 }
             }
 
@@ -503,7 +688,7 @@ namespace NeonDistrict.Core.Vehicles
             }
 
             LogVehicleEvent(rec.VehicleId, prev.ToString(), rec.State.ToString(), "Repair", rec.Durability, idempotencyKey);
-            var result = VehicleOperationResult.Success(rec, payRes);
+            var result = VehicleOperationResult.Success(rec, payRes, false, grossCost, insuranceClaimDiscount, netPaid);
             _idempotentOps[idempotencyKey] = result;
             return result;
         }
@@ -528,18 +713,27 @@ namespace NeonDistrict.Core.Vehicles
                     "Vehicle is not impounded. Current state: " + rec.State);
             }
 
+            long grossCost = rec.ImpoundFine;
+            long insuranceClaimDiscount = CalculateInsuranceClaimDiscount(rec, grossCost, false);
+            long netPaid = grossCost - insuranceClaimDiscount;
+
             LedgerResult payRes = null;
-            if (rec.ImpoundFine > 0)
+            if (grossCost > 0)
             {
-                payRes = _ledger.RecordExpense(
+                VehicleOperationResult paymentFailure;
+                if (!TrySettleInsuredExpense(
+                    rec,
                     paymentAccount,
-                    rec.ImpoundFine,
+                    grossCost,
+                    insuranceClaimDiscount,
                     TransactionPurpose.VehicleImpoundRedeem,
                     idempotencyKey,
-                    "Redeem impounded vehicle " + rec.VehicleId);
-                if (!payRes.Ok)
+                    "Redeem impounded vehicle " + rec.VehicleId,
+                    "ImpoundRedeem",
+                    out payRes,
+                    out paymentFailure))
                 {
-                    return VehicleOperationResult.Failure(payRes.ErrorCode, payRes.ErrorMessage, payRes);
+                    return paymentFailure;
                 }
             }
 
@@ -548,7 +742,7 @@ namespace NeonDistrict.Core.Vehicles
             rec.IsSpawnedInScene = false;
             LogVehicleEvent(rec.VehicleId, prev.ToString(), rec.State.ToString(), "Redeem", rec.Durability, idempotencyKey);
 
-            var result = VehicleOperationResult.Success(rec, payRes);
+            var result = VehicleOperationResult.Success(rec, payRes, false, grossCost, insuranceClaimDiscount, netPaid);
             _idempotentOps[idempotencyKey] = result;
             return result;
         }
@@ -592,6 +786,13 @@ namespace NeonDistrict.Core.Vehicles
                 {
                     return false;
                 }
+                if (rec.Upgrades == null
+                    || rec.Upgrades.InsuranceClaimsUsed < 0
+                    || rec.Upgrades.TotalInsuranceSaved < 0
+                    || rec.Upgrades.BonusNitroCapacity < 0.0)
+                {
+                    return false;
+                }
             }
             return true;
         }
@@ -609,7 +810,24 @@ namespace NeonDistrict.Core.Vehicles
 
             foreach (DomainEvent evt in events)
             {
-                if (evt == null || evt.EventType != DomainEventType.VehicleStateChanged || evt.Metadata == null)
+                if (evt == null || evt.Metadata == null)
+                {
+                    continue;
+                }
+
+                if (evt.EventType == DomainEventType.VehicleUpgradePurchased)
+                {
+                    ReplayVehicleUpgradeEvent(registry, catalog, evt);
+                    continue;
+                }
+
+                if (evt.EventType == DomainEventType.VehicleInsuranceClaimed)
+                {
+                    ReplayVehicleInsuranceClaimEvent(registry, catalog, evt);
+                    continue;
+                }
+
+                if (evt.EventType != DomainEventType.VehicleStateChanged)
                 {
                     continue;
                 }
@@ -639,25 +857,10 @@ namespace NeonDistrict.Core.Vehicles
                     continue;
                 }
 
-                VehicleRecord rec;
-                if (!registry._ownedVehicles.TryGetValue(vehicleId, out rec))
+                VehicleRecord rec = GetOrCreateReplayRecord(registry, catalog, vehicleId);
+                if (rec == null)
                 {
-                    VehicleConfig cfg;
-                    if (!catalog.TryGetVehicle(vehicleId, out cfg))
-                    {
-                        continue;
-                    }
-                    rec = new VehicleRecord
-                    {
-                        VehicleId = cfg.Id,
-                        DisplayName = cfg.DisplayName,
-                        VehicleClass = cfg.VehicleClass,
-                        MaxDurability = cfg.MaxDurability,
-                        PurchasePrice = cfg.Price,
-                        RepairCostBase = cfg.RepairCostBase,
-                        ImpoundFine = cfg.ImpoundFine
-                    };
-                    registry._ownedVehicles[cfg.Id] = rec;
+                    continue;
                 }
 
                 rec.State = parsedState;
@@ -666,6 +869,329 @@ namespace NeonDistrict.Core.Vehicles
             }
 
             return registry;
+        }
+
+        private static VehicleRecord GetOrCreateReplayRecord(
+            VehicleRegistry registry,
+            ExternalConfigCatalog catalog,
+            string vehicleId)
+        {
+            if (string.IsNullOrEmpty(vehicleId))
+            {
+                return null;
+            }
+
+            VehicleRecord rec;
+            if (registry._ownedVehicles.TryGetValue(vehicleId, out rec))
+            {
+                if (rec.Upgrades == null)
+                {
+                    rec.Upgrades = new VehicleUpgradeAndInsuranceState();
+                }
+                return rec;
+            }
+
+            VehicleConfig cfg;
+            if (!catalog.TryGetVehicle(vehicleId, out cfg))
+            {
+                return null;
+            }
+
+            rec = new VehicleRecord
+            {
+                VehicleId = cfg.Id,
+                DisplayName = cfg.DisplayName,
+                VehicleClass = cfg.VehicleClass,
+                MaxDurability = cfg.MaxDurability,
+                NitroCapacity = cfg.NitroCapacity,
+                PurchasePrice = cfg.Price,
+                RepairCostBase = cfg.RepairCostBase,
+                ImpoundFine = cfg.ImpoundFine,
+                Upgrades = new VehicleUpgradeAndInsuranceState()
+            };
+            registry._ownedVehicles[cfg.Id] = rec;
+            return rec;
+        }
+
+        private static void ReplayVehicleUpgradeEvent(
+            VehicleRegistry registry,
+            ExternalConfigCatalog catalog,
+            DomainEvent evt)
+        {
+            VehicleRecord rec = GetOrCreateReplayRecord(registry, catalog, evt.AggregateId);
+            if (rec == null)
+            {
+                return;
+            }
+
+            string typeStr;
+            if (!evt.Metadata.TryGetValue("upgradeType", out typeStr))
+            {
+                return;
+            }
+
+            VehicleUpgradeType upgradeType;
+            if (!Enum.TryParse(typeStr, true, out upgradeType))
+            {
+                return;
+            }
+
+            VehicleUpgradeConfig upgradeCfg;
+            if (catalog.TryGetVehicleUpgradeByType(upgradeType, out upgradeCfg))
+            {
+                ApplyUpgradeEffects(rec, upgradeCfg, catalog);
+            }
+            else
+            {
+                switch (upgradeType)
+                {
+                    case VehicleUpgradeType.ArmorReinforcement:
+                        rec.Upgrades.HasArmorReinforcement = true;
+                        rec.Upgrades.ArmorUpgradeLevel = Math.Max(1, rec.Upgrades.ArmorUpgradeLevel);
+                        break;
+                    case VehicleUpgradeType.NitroExpansion:
+                        rec.Upgrades.HasNitroExpansion = true;
+                        rec.Upgrades.NitroUpgradeLevel = Math.Max(1, rec.Upgrades.NitroUpgradeLevel);
+                        break;
+                    case VehicleUpgradeType.VehicleInsurance:
+                        rec.Upgrades.HasVehicleInsurance = true;
+                        break;
+                }
+            }
+
+            string maxDurStr;
+            int parsedMaxDur;
+            if (evt.Metadata.TryGetValue("maxDurability", out maxDurStr)
+                && int.TryParse(maxDurStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedMaxDur)
+                && parsedMaxDur > 0)
+            {
+                rec.MaxDurability = parsedMaxDur;
+            }
+
+            string durStr;
+            int parsedDur;
+            if (evt.Metadata.TryGetValue("durability", out durStr)
+                && int.TryParse(durStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedDur))
+            {
+                rec.Durability = Clamp(parsedDur, 0, rec.MaxDurability);
+            }
+
+            string bonusNitroStr;
+            double parsedBonusNitro;
+            if (evt.Metadata.TryGetValue("bonusNitroCapacity", out bonusNitroStr)
+                && double.TryParse(bonusNitroStr, NumberStyles.Float, CultureInfo.InvariantCulture, out parsedBonusNitro)
+                && parsedBonusNitro >= 0.0)
+            {
+                rec.Upgrades.BonusNitroCapacity = parsedBonusNitro;
+            }
+
+            string nitroCapStr;
+            double parsedNitroCap;
+            if (evt.Metadata.TryGetValue("nitroCapacity", out nitroCapStr)
+                && double.TryParse(nitroCapStr, NumberStyles.Float, CultureInfo.InvariantCulture, out parsedNitroCap)
+                && parsedNitroCap >= 0.0)
+            {
+                rec.NitroCapacity = parsedNitroCap;
+            }
+        }
+
+        private static void ReplayVehicleInsuranceClaimEvent(
+            VehicleRegistry registry,
+            ExternalConfigCatalog catalog,
+            DomainEvent evt)
+        {
+            VehicleRecord rec = GetOrCreateReplayRecord(registry, catalog, evt.AggregateId);
+            if (rec == null)
+            {
+                return;
+            }
+
+            long discount = evt.Amount;
+            string discountStr;
+            long parsedDiscount;
+            if (evt.Metadata.TryGetValue("discount", out discountStr)
+                && long.TryParse(discountStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedDiscount))
+            {
+                discount = parsedDiscount;
+            }
+
+            rec.Upgrades.InsuranceClaimsUsed++;
+            if (discount > 0)
+            {
+                rec.Upgrades.TotalInsuranceSaved += discount;
+            }
+        }
+
+        private long CalculateInsuranceClaimDiscount(VehicleRecord rec, long grossCost, bool isRepair)
+        {
+            if (rec == null || grossCost <= 0 || rec.Upgrades == null || !rec.Upgrades.HasVehicleInsurance)
+            {
+                return 0;
+            }
+
+            VehicleUpgradeConfig insCfg;
+            if (!_catalog.TryGetVehicleUpgradeByType(VehicleUpgradeType.VehicleInsurance, out insCfg))
+            {
+                return 0;
+            }
+
+            if (insCfg.MaxClaimsPerPolicy > 0 && rec.Upgrades.InsuranceClaimsUsed >= insCfg.MaxClaimsPerPolicy)
+            {
+                return 0;
+            }
+
+            double rate = isRepair ? insCfg.RepairDiscountRate : insCfg.ImpoundDiscountRate;
+            if (rate <= 0.0)
+            {
+                return 0;
+            }
+            if (rate > 1.0)
+            {
+                rate = 1.0;
+            }
+
+            long discount = (long)Math.Round(grossCost * rate, MidpointRounding.AwayFromZero);
+            if (discount < 0) discount = 0;
+            if (discount > grossCost) discount = grossCost;
+            return discount;
+        }
+
+        private bool TrySettleInsuredExpense(
+            VehicleRecord rec,
+            AccountType paymentAccount,
+            long grossCost,
+            long insuranceClaimDiscount,
+            TransactionPurpose expensePurpose,
+            string idempotencyKey,
+            string expenseNote,
+            string claimType,
+            out LedgerResult payRes,
+            out VehicleOperationResult failure)
+        {
+            payRes = null;
+            failure = null;
+
+            long netPaid = grossCost - insuranceClaimDiscount;
+            if (insuranceClaimDiscount > 0)
+            {
+                if (paymentAccount == AccountType.Dirty)
+                {
+                    failure = VehicleOperationResult.Failure(
+                        LedgerErrors.DirtyMoneyForbidden,
+                        "Dirty money cannot be used for " + expensePurpose + ".");
+                    return false;
+                }
+                if (paymentAccount != AccountType.Cash && paymentAccount != AccountType.Bank)
+                {
+                    failure = VehicleOperationResult.Failure(
+                        LedgerErrors.InvalidAccount,
+                        "Insured payment must use Cash or Bank.");
+                    return false;
+                }
+                if (_ledger.GetBalance(paymentAccount) < netPaid)
+                {
+                    failure = VehicleOperationResult.Failure(
+                        LedgerErrors.InsufficientFunds,
+                        "Insufficient balance in " + paymentAccount + ".");
+                    return false;
+                }
+
+                LedgerResult claimRes = _ledger.RecordIncome(
+                    paymentAccount,
+                    insuranceClaimDiscount,
+                    TransactionPurpose.VehicleInsuranceClaim,
+                    idempotencyKey + ":claim",
+                    "Insurance claim (" + claimType + ") for " + rec.VehicleId);
+                if (!claimRes.Ok)
+                {
+                    failure = VehicleOperationResult.Failure(claimRes.ErrorCode, claimRes.ErrorMessage, claimRes);
+                    return false;
+                }
+            }
+
+            payRes = _ledger.RecordExpense(
+                paymentAccount,
+                grossCost,
+                expensePurpose,
+                idempotencyKey,
+                expenseNote);
+            if (!payRes.Ok)
+            {
+                failure = VehicleOperationResult.Failure(payRes.ErrorCode, payRes.ErrorMessage, payRes);
+                return false;
+            }
+
+            if (insuranceClaimDiscount > 0)
+            {
+                rec.Upgrades.InsuranceClaimsUsed++;
+                rec.Upgrades.TotalInsuranceSaved += insuranceClaimDiscount;
+                LogVehicleInsuranceClaimedEvent(
+                    rec,
+                    claimType,
+                    paymentAccount,
+                    grossCost,
+                    insuranceClaimDiscount,
+                    netPaid,
+                    idempotencyKey);
+            }
+
+            return true;
+        }
+
+        private static void ApplyUpgradeEffects(
+            VehicleRecord rec,
+            VehicleUpgradeConfig upgradeCfg,
+            ExternalConfigCatalog catalog)
+        {
+            if (rec == null || upgradeCfg == null)
+            {
+                return;
+            }
+            if (rec.Upgrades == null)
+            {
+                rec.Upgrades = new VehicleUpgradeAndInsuranceState();
+            }
+
+            VehicleConfig vehicleCfg = null;
+            bool hasVehicleCfg = catalog != null && catalog.TryGetVehicle(rec.VehicleId, out vehicleCfg);
+            int baseMaxDurability = hasVehicleCfg ? vehicleCfg.MaxDurability : rec.MaxDurability;
+            double baseNitro = hasVehicleCfg ? vehicleCfg.NitroCapacity : rec.NitroCapacity;
+
+            switch (upgradeCfg.UpgradeType)
+            {
+                case VehicleUpgradeType.ArmorReinforcement:
+                    if (!rec.Upgrades.HasArmorReinforcement)
+                    {
+                        int ratioBonus = (int)Math.Round(
+                            baseMaxDurability * Math.Max(0.0, upgradeCfg.DurabilityBonusRatio),
+                            MidpointRounding.AwayFromZero);
+                        int durabilityBonus = Math.Max(0, ratioBonus + Math.Max(0, upgradeCfg.FlatDurabilityBonus));
+                        rec.Upgrades.HasArmorReinforcement = true;
+                        rec.Upgrades.ArmorUpgradeLevel = Math.Max(1, upgradeCfg.MaxLevel);
+                        rec.MaxDurability = baseMaxDurability + durabilityBonus;
+                        if (rec.Durability > 0)
+                        {
+                            rec.Durability = Clamp(rec.Durability + durabilityBonus, 0, rec.MaxDurability);
+                        }
+                    }
+                    break;
+
+                case VehicleUpgradeType.NitroExpansion:
+                    if (!rec.Upgrades.HasNitroExpansion)
+                    {
+                        double nitroBonus = Math.Max(0.0, baseNitro * Math.Max(0.0, upgradeCfg.NitroCapacityBonusRatio))
+                            + Math.Max(0.0, upgradeCfg.FlatNitroBonus);
+                        rec.Upgrades.HasNitroExpansion = true;
+                        rec.Upgrades.NitroUpgradeLevel = Math.Max(1, upgradeCfg.MaxLevel);
+                        rec.Upgrades.BonusNitroCapacity = nitroBonus;
+                        rec.NitroCapacity = baseNitro + nitroBonus;
+                    }
+                    break;
+
+                case VehicleUpgradeType.VehicleInsurance:
+                    rec.Upgrades.HasVehicleInsurance = true;
+                    break;
+            }
         }
 
         private bool TryCheckIdempotency(string idempotencyKey, out VehicleOperationResult result)
@@ -679,12 +1205,102 @@ namespace NeonDistrict.Core.Vehicles
             VehicleOperationResult existing;
             if (_idempotentOps.TryGetValue(idempotencyKey, out existing))
             {
-                result = VehicleOperationResult.Success(existing.Vehicle, existing.LedgerResult, true);
+                result = VehicleOperationResult.Success(
+                    existing.Vehicle,
+                    existing.LedgerResult,
+                    true,
+                    existing.GrossCost,
+                    existing.InsuranceClaimDiscount,
+                    existing.NetPaid);
                 return false;
             }
 
             result = null;
             return true;
+        }
+
+        private void LogVehicleUpgradePurchasedEvent(
+            VehicleRecord rec,
+            VehicleUpgradeConfig upgradeCfg,
+            AccountType paymentAccount,
+            long cost,
+            string idempotencyKey)
+        {
+            if (_eventLog == null)
+            {
+                return;
+            }
+
+            TransactionPurpose purpose = upgradeCfg.UpgradeType == VehicleUpgradeType.VehicleInsurance
+                ? TransactionPurpose.VehicleInsurancePremium
+                : TransactionPurpose.VehicleUpgrade;
+
+            var meta = new Dictionary<string, string>
+            {
+                { "vehicleId", rec.VehicleId },
+                { "upgradeId", upgradeCfg.Id ?? string.Empty },
+                { "upgradeType", upgradeCfg.UpgradeType.ToString() },
+                { "paymentAccount", paymentAccount.ToString() },
+                { "cost", cost.ToString(CultureInfo.InvariantCulture) },
+                { "maxDurability", rec.MaxDurability.ToString(CultureInfo.InvariantCulture) },
+                { "durability", rec.Durability.ToString(CultureInfo.InvariantCulture) },
+                { "bonusNitroCapacity", rec.Upgrades.BonusNitroCapacity.ToString("R", CultureInfo.InvariantCulture) },
+                { "nitroCapacity", rec.NitroCapacity.ToString("R", CultureInfo.InvariantCulture) }
+            };
+
+            _eventLog.Append(
+                DomainEventType.VehicleUpgradePurchased,
+                rec.VehicleId,
+                idempotencyKey ?? string.Empty,
+                paymentAccount,
+                null,
+                purpose,
+                cost,
+                0,
+                0,
+                string.Empty,
+                "PurchaseUpgrade:" + upgradeCfg.UpgradeType,
+                meta);
+        }
+
+        private void LogVehicleInsuranceClaimedEvent(
+            VehicleRecord rec,
+            string claimType,
+            AccountType paymentAccount,
+            long grossCost,
+            long discount,
+            long netPaid,
+            string idempotencyKey)
+        {
+            if (_eventLog == null)
+            {
+                return;
+            }
+
+            var meta = new Dictionary<string, string>
+            {
+                { "vehicleId", rec.VehicleId },
+                { "claimType", claimType ?? string.Empty },
+                { "grossCost", grossCost.ToString(CultureInfo.InvariantCulture) },
+                { "discount", discount.ToString(CultureInfo.InvariantCulture) },
+                { "netPaid", netPaid.ToString(CultureInfo.InvariantCulture) },
+                { "claimsUsed", rec.Upgrades.InsuranceClaimsUsed.ToString(CultureInfo.InvariantCulture) },
+                { "totalSaved", rec.Upgrades.TotalInsuranceSaved.ToString(CultureInfo.InvariantCulture) }
+            };
+
+            _eventLog.Append(
+                DomainEventType.VehicleInsuranceClaimed,
+                rec.VehicleId,
+                idempotencyKey ?? string.Empty,
+                null,
+                paymentAccount,
+                TransactionPurpose.VehicleInsuranceClaim,
+                discount,
+                0,
+                0,
+                string.Empty,
+                "InsuranceClaim:" + claimType,
+                meta);
         }
 
         private void LogVehicleEvent(

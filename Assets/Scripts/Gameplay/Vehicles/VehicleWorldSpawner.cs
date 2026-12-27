@@ -81,6 +81,37 @@ namespace NeonDistrict.Gameplay.Vehicles
             return _activeVehicles.Values;
         }
 
+        public bool ApplyUpgradeState(string vehicleId, VehicleUpgradeAndInsuranceState state)
+        {
+            if (TryGetSpawnedVehicle(vehicleId, out var controller))
+            {
+                controller.ApplyUpgradeState(state);
+                return true;
+            }
+            return false;
+        }
+
+        public int ApplyUpgradeState(VehicleUpgradeAndInsuranceState state)
+        {
+            int updated = 0;
+            foreach (var kv in _activeVehicles)
+            {
+                if (kv.Value != null)
+                {
+                    kv.Value.ApplyUpgradeState(state);
+                    updated++;
+                }
+            }
+            return updated;
+        }
+
+        public bool SyncVehicleUpgrades(string vehicleId)
+        {
+            if (_registry == null || string.IsNullOrEmpty(vehicleId)) return false;
+            if (!_registry.TryGetUpgradeAndInsuranceState(vehicleId, out var state)) return false;
+            return ApplyUpgradeState(vehicleId, state);
+        }
+
         public bool TrySpawnOwnedVehicle(string vehicleId, Vector3 position, float yawDegrees, out RealisticVehicleController controller)
         {
             controller = null;
@@ -327,6 +358,10 @@ namespace NeonDistrict.Gameplay.Vehicles
 
             var controller = root.AddComponent<RealisticVehicleController>();
             controller.Initialize(cfg, _registry, _audioController, rec.State);
+            if (rec != null && rec.Upgrades != null)
+            {
+                controller.ApplyUpgradeState(rec.Upgrades);
+            }
             return controller;
         }
 

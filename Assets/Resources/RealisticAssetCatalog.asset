@@ -85,10 +85,13 @@ MonoBehaviour:
     occlusion: {fileID: 2800000, guid: ba3630369cb201549a1acb7215770fbf, type: 3}
   urpLitShader: {fileID: 4800000, guid: 933532a4fcc9baf4fa0491de14d08ed7, type: 3}
   skyboxPanoramicShader: {fileID: 109, guid: 0000000000000000f000000000000000, type: 0}
+  urpParticlesUnlitShader: {fileID: 4800000, guid: 933532a4fcc9baf4fa0491de14d08ed7, type: 3}
   urpLitTemplateMaterial: {fileID: 210000001}
   urpEmissiveTemplateMaterial: {fileID: 210000002}
   skyboxPanoramicTemplateMaterial: {fileID: 210000003}
+  urpParticlesUnlitTemplateMaterial: {fileID: 210000004}
   cityAmbienceClip: {fileID: 8300000, guid: 057a6aa639a7ba240969d7b1dbfca48a, type: 3}
+  rainAmbienceClip: {fileID: 8300000, guid: 87b776d17a357734881dfbc9d0d9f810, type: 3}
   footstepClips:
   - {fileID: 8300000, guid: dc4ed6f492cb800448aea068a222b0a3, type: 3}
   - {fileID: 8300000, guid: 78f0224a38dab064086d565c9bfd4b28, type: 3}
@@ -213,5 +216,42 @@ Material:
     - _Rotation: 115
     m_Colors:
     - _Tint: {r: 0.5, g: 0.5, b: 0.5, a: 1}
+  m_BuildTextureStacks: []
+  m_AllowLocking: 1
+--- !u!21 &210000004
+Material:
+  serializedVersion: 8
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: Template_URP_Particle
+  m_Shader: {fileID: 4800000, guid: 933532a4fcc9baf4fa0491de14d08ed7, type: 3}
+  m_Parent: {fileID: 0}
+  m_ModifiedSerializedProperties: 0
+  m_ValidKeywords:
+  - _SURFACE_TYPE_TRANSPARENT
+  m_InvalidKeywords: []
+  m_LightmapFlags: 4
+  m_EnableInstancingVariants: 0
+  m_DoubleSidedGI: 0
+  m_CustomRenderQueue: 3000
+  stringTagMap:
+    RenderType: Transparent
+  disabledShaderPasses: []
+  m_LockedProperties: 
+  m_SavedProperties:
+    serializedVersion: 3
+    m_TexEnvs: []
+    m_Ints: []
+    m_Floats:
+    - _Blend: 0
+    - _DstBlend: 10
+    - _SrcBlend: 5
+    - _Surface: 1
+    - _ZWrite: 0
+    m_Colors:
+    - _BaseColor: {r: 0.72, g: 0.88, b: 1, a: 0.42}
+    - _EmissionColor: {r: 0.77, g: 1.12, b: 1.4, a: 1}
   m_BuildTextureStacks: []
   m_AllowLocking: 1

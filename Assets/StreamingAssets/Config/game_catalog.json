@@ -227,12 +227,37 @@
         "逃逸撤离",
         "结算销赃"
       ]
+    },
+    {
+      "id": "contract_garage_heist",
+      "title": "黑市车库劫案",
+      "description": "切断地下黑市车库安保电源，破拆卷帘门劫走高价改装载具，冲破警方路障并送抵安全屋交车结算。",
+      "factionId": "underground_crew",
+      "rivalFactionId": "industrial_syndicate",
+      "minReputation": 0,
+      "depositAmount": 2500,
+      "baseDirtyReward": 16000,
+      "stealthBonusDirty": 3500,
+      "assaultBonusDirty": 5000,
+      "cleanBonusCash": 2000,
+      "timeLimitSeconds": 420,
+      "repGainOnSuccess": 22,
+      "repLossOnFail": 15,
+      "rivalRepDelta": -12,
+      "forfeitRatioOnAbort": 0.6,
+      "stages": [
+        "断电/干扰安保",
+        "破拆车库卷帘门",
+        "驾驶目标高价载具冲破警方路障",
+        "安全屋交车结算"
+      ]
     }
   ],
   "launderChannels": [
     {
       "id": "safehouse_terminal",
       "displayName": "安全屋洗钱终端",
+      "minFeeRate": 0.05,
       "baseFeeRate": 0.15,
       "wantedSurchargePerStar": 0.04,
       "maxFeeRate": 0.55,
@@ -246,6 +271,7 @@
     {
       "id": "blackmarket_broker",
       "displayName": "黑市现金渠道",
+      "minFeeRate": 0.10,
       "baseFeeRate": 0.22,
       "wantedSurchargePerStar": 0.05,
       "maxFeeRate": 0.65,
@@ -259,6 +285,7 @@
     {
       "id": "chamber_shell",
       "displayName": "商会空壳账目",
+      "minFeeRate": 0.05,
       "baseFeeRate": 0.10,
       "wantedSurchargePerStar": 0.03,
       "maxFeeRate": 0.45,
@@ -268,6 +295,139 @@
       "targetAccount": "Bank",
       "requiredFactionId": "street_guild",
       "minReputation": 20
+    }
+  ],
+  "cityAlert": {
+    "crimeDecaySeconds": 90,
+    "scorePerCrimeEvent": 2,
+    "scorePerWantedStar": 2,
+    "tiers": [
+      {
+        "level": "Low",
+        "displayName": "低警戒",
+        "minCrimeScore": 0,
+        "minPeakWanted": 0,
+        "launderFeeSurcharge": 0.0,
+        "roadblockCount": 0,
+        "patrolDensityMultiplier": 1.0,
+        "restrictedItemIds": []
+      },
+      {
+        "level": "Medium",
+        "displayName": "中警戒",
+        "minCrimeScore": 3,
+        "minPeakWanted": 2,
+        "launderFeeSurcharge": 0.05,
+        "roadblockCount": 1,
+        "patrolDensityMultiplier": 1.35,
+        "restrictedItemIds": []
+      },
+      {
+        "level": "High",
+        "displayName": "高警戒",
+        "minCrimeScore": 6,
+        "minPeakWanted": 3,
+        "launderFeeSurcharge": 0.10,
+        "roadblockCount": 2,
+        "patrolDensityMultiplier": 1.75,
+        "restrictedItemIds": [
+          "wpn_ak47",
+          "armor_heavy"
+        ]
+      },
+      {
+        "level": "Lockdown",
+        "displayName": "戒严",
+        "minCrimeScore": 10,
+        "minPeakWanted": 5,
+        "launderFeeSurcharge": 0.18,
+        "roadblockCount": 4,
+        "patrolDensityMultiplier": 2.25,
+        "restrictedItemIds": [
+          "wpn_ak47",
+          "armor_heavy",
+          "veh_police_01"
+        ]
+      }
+    ]
+  },
+  "vehicleUpgrades": [
+    {
+      "id": "upg_armor_reinforce",
+      "upgradeType": "ArmorReinforcement",
+      "displayName": "强化装甲",
+      "description": "加固车身骨架与防弹板，大幅提升载具最大耐久。",
+      "cost": 3200,
+      "maxLevel": 1,
+      "durabilityBonusRatio": 0.40,
+      "flatDurabilityBonus": 40,
+      "nitroCapacityBonusRatio": 0.0,
+      "flatNitroBonus": 0.0,
+      "repairDiscountRate": 0.0,
+      "impoundDiscountRate": 0.0,
+      "maxClaimsPerPolicy": 0
+    },
+    {
+      "id": "upg_nitro_expand",
+      "upgradeType": "NitroExpansion",
+      "displayName": "氮气扩容",
+      "description": "加装双联高压氮气瓶，提升氮气容量与冲卡加速能力。",
+      "cost": 2600,
+      "maxLevel": 1,
+      "durabilityBonusRatio": 0.0,
+      "flatDurabilityBonus": 0,
+      "nitroCapacityBonusRatio": 0.50,
+      "flatNitroBonus": 30.0,
+      "repairDiscountRate": 0.0,
+      "impoundDiscountRate": 0.0,
+      "maxClaimsPerPolicy": 0
+    },
+    {
+      "id": "upg_vehicle_insurance",
+      "upgradeType": "VehicleInsurance",
+      "displayName": "车辆保险",
+      "description": "投保后在街头损毁修车或警方扣押赎回时按比例理赔减免。",
+      "cost": 2200,
+      "maxLevel": 1,
+      "durabilityBonusRatio": 0.0,
+      "flatDurabilityBonus": 0,
+      "nitroCapacityBonusRatio": 0.0,
+      "flatNitroBonus": 0.0,
+      "repairDiscountRate": 0.60,
+      "impoundDiscountRate": 0.50,
+      "maxClaimsPerPolicy": 3
+    }
+  ],
+  "weatherPresets": [
+    {
+      "mode": "ClearDusk",
+      "id": "weather_clear_dusk",
+      "displayName": "晴朗黄昏",
+      "transitionDurationSeconds": 2.5,
+      "sunIntensity": 1.35,
+      "sunColorTemperature": 3800.0,
+      "ambientIntensity": 0.85,
+      "fogDensity": 0.0045,
+      "neonEmissionMultiplier": 1.0,
+      "streetlightIntensityMultiplier": 0.7,
+      "rainParticleRate": 0.0,
+      "roadWetnessSmoothness": 0.25,
+      "ambientRainVolume": 0.0
+    },
+    {
+      "mode": "NeonRainyNight",
+      "id": "weather_neon_rainy_night",
+      "displayName": "霓虹雨夜",
+      "transitionDurationSeconds": 2.5,
+      "sunIntensity": 0.28,
+      "sunColorTemperature": 9200.0,
+      "ambientIntensity": 0.42,
+      "fogDensity": 0.012,
+      "neonEmissionMultiplier": 2.8,
+      "streetlightIntensityMultiplier": 2.2,
+      "rainParticleRate": 850.0,
+      "roadWetnessSmoothness": 0.88,
+      "ambientRainVolume": 0.65
     }
   ]
 }

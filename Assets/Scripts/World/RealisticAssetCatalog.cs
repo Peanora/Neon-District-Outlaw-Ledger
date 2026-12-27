@@ -102,6 +102,7 @@ namespace NeonDistrict.World
         // Audio
         public const string AudioCityAmbience = "Assets/ExternalAssets/Realistic/FabPackages/Ambience_SFX/Essential_Ambience_SK/City/Ambience_Downtown_2_Traffic.wav";
         public const string AudioCityAmbienceFallback = "Assets/ExternalAssets/Realistic/FabPackages/Ambience_SFX/Essential_Ambience_SK/City/Ambience_Downtown_1.wav";
+        public const string AudioRainAmbience = "Assets/ExternalAssets/Realistic/FabPackages/Ambience_SFX/Essential_Ambience_SK/City/Ambience_Urban_Rain.wav";
         public static readonly string[] AudioFootsteps =
         {
             "Assets/ExternalAssets/Realistic/Audio/kenney_impactsounds/footstep_concrete_000.ogg",
@@ -190,12 +191,15 @@ namespace NeonDistrict.World
         [Header("Shader & Material Templates")]
         public Shader urpLitShader;
         public Shader skyboxPanoramicShader;
+        public Shader urpParticlesUnlitShader;
         public Material urpLitTemplateMaterial;
         public Material urpEmissiveTemplateMaterial;
         public Material skyboxPanoramicTemplateMaterial;
+        public Material urpParticlesUnlitTemplateMaterial;
 
         [Header("Audio")]
         public AudioClip cityAmbienceClip;
+        public AudioClip rainAmbienceClip;
         public List<AudioClip> footstepClips = new List<AudioClip>();
         public AudioClip interactClip;
         public AudioClip uiToggleClip;
@@ -264,12 +268,15 @@ namespace NeonDistrict.World
         public bool HasCompleteBakedTemplates =>
             urpLitShader != null &&
             skyboxPanoramicShader != null &&
+            urpParticlesUnlitShader != null &&
             urpLitTemplateMaterial != null &&
             urpLitTemplateMaterial.shader != null &&
             urpEmissiveTemplateMaterial != null &&
             urpEmissiveTemplateMaterial.shader != null &&
             skyboxPanoramicTemplateMaterial != null &&
-            skyboxPanoramicTemplateMaterial.shader != null;
+            skyboxPanoramicTemplateMaterial.shader != null &&
+            urpParticlesUnlitTemplateMaterial != null &&
+            urpParticlesUnlitTemplateMaterial.shader != null;
 
         public int CountLoadedVehicles()
         {
@@ -496,6 +503,58 @@ namespace NeonDistrict.World
             return mat;
         }
 
+        public static Material CreateRainParticleMaterial(RealisticAssetCatalog catalog = null)
+        {
+            var activeCatalog = ResolveActiveCatalog(catalog);
+            Material mat = null;
+
+            if (activeCatalog != null && activeCatalog.urpParticlesUnlitTemplateMaterial != null)
+            {
+                mat = new Material(activeCatalog.urpParticlesUnlitTemplateMaterial)
+                {
+                    name = "Mat_NeonRain_Particles"
+                };
+            }
+            else if (activeCatalog != null && activeCatalog.urpParticlesUnlitShader != null)
+            {
+                mat = new Material(activeCatalog.urpParticlesUnlitShader)
+                {
+                    name = "Mat_NeonRain_Particles"
+                };
+            }
+            else
+            {
+                var shader = Shader.Find("Universal Render Pipeline/Particles/Unlit")
+                    ?? Shader.Find("Particles/Standard Unlit")
+                    ?? Shader.Find("Universal Render Pipeline/Unlit")
+                    ?? Shader.Find("Universal Render Pipeline/Lit")
+                    ?? Shader.Find("Standard");
+                if (shader != null)
+                {
+                    mat = new Material(shader) { name = "Mat_NeonRain_Particles" };
+                }
+            }
+
+            if (mat == null) return null;
+
+            Color rainTint = new Color(0.72f, 0.88f, 1.0f, 0.42f);
+            if (mat.HasProperty("_BaseColor")) mat.SetColor("_BaseColor", rainTint);
+            if (mat.HasProperty("_Color")) mat.SetColor("_Color", rainTint);
+            if (mat.HasProperty("_Surface")) mat.SetFloat("_Surface", 1f);
+            if (mat.HasProperty("_Blend")) mat.SetFloat("_Blend", 0f);
+            if (mat.HasProperty("_SrcBlend")) mat.SetFloat("_SrcBlend", (float)UnityEngine.Rendering.BlendMode.SrcAlpha);
+            if (mat.HasProperty("_DstBlend")) mat.SetFloat("_DstBlend", (float)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha);
+            if (mat.HasProperty("_ZWrite")) mat.SetFloat("_ZWrite", 0f);
+            if (mat.HasProperty("_EmissionColor"))
+            {
+                mat.EnableKeyword("_EMISSION");
+                mat.SetColor("_EmissionColor", new Color(0.55f, 0.80f, 1.0f) * 1.4f);
+            }
+            mat.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
+            mat.renderQueue = (int)UnityEngine.Rendering.RenderQueue.Transparent;
+            return mat;
+        }
+
         private static Texture2D BuildSmoothnessFromRoughness(Texture2D roughness)
         {
             try
@@ -612,6 +671,7 @@ namespace NeonDistrict.World
 
             cityAmbienceClip = LoadAsset<AudioClip>(RealisticAssetPaths.AudioCityAmbience)
                                ?? LoadAsset<AudioClip>(RealisticAssetPaths.AudioCityAmbienceFallback);
+            rainAmbienceClip = LoadAsset<AudioClip>(RealisticAssetPaths.AudioRainAmbience);
             footstepClips = new List<AudioClip>();
             foreach (var p in RealisticAssetPaths.AudioFootsteps)
             {
@@ -639,6 +699,10 @@ namespace NeonDistrict.World
             {
                 skyboxPanoramicShader = RenderSettings.skybox.shader;
             }
+            urpParticlesUnlitShader = Shader.Find("Universal Render Pipeline/Particles/Unlit")
+                ?? UnityEditor.AssetDatabase.LoadAssetAtPath<Shader>("Packages/com.unity.render-pipelines.universal/Shaders/Particles/ParticlesUnlit.shader")
+                ?? Shader.Find("Particles/Standard Unlit")
+                ?? urpLitShader;
 
             bool isPersistentAsset = UnityEditor.AssetDatabase.Contains(this);
             string assetPath = isPersistentAsset ? UnityEditor.AssetDatabase.GetAssetPath(this) : null;
@@ -692,6 +756,33 @@ namespace NeonDistrict.World
                     skyboxPanoramicTemplateMaterial.SetFloat("_Exposure", 1.05f);
                     skyboxPanoramicTemplateMaterial.SetFloat("_Rotation", 115f);
                     if (isPersistentAsset) UnityEditor.EditorUtility.SetDirty(skyboxPanoramicTemplateMaterial);
+                }
+            }
+
+            if (urpParticlesUnlitShader != null)
+            {
+                urpParticlesUnlitTemplateMaterial = EnsureTemplateMaterial(
+                    urpParticlesUnlitTemplateMaterial, "Template_URP_Particle", urpParticlesUnlitShader, isPersistentAsset, assetPath);
+                if (urpParticlesUnlitTemplateMaterial != null)
+                {
+                    Color rainTint = new Color(0.72f, 0.88f, 1.0f, 0.42f);
+                    if (urpParticlesUnlitTemplateMaterial.HasProperty("_BaseColor"))
+                        urpParticlesUnlitTemplateMaterial.SetColor("_BaseColor", rainTint);
+                    if (urpParticlesUnlitTemplateMaterial.HasProperty("_Color"))
+                        urpParticlesUnlitTemplateMaterial.SetColor("_Color", rainTint);
+                    if (urpParticlesUnlitTemplateMaterial.HasProperty("_Surface"))
+                        urpParticlesUnlitTemplateMaterial.SetFloat("_Surface", 1f);
+                    if (urpParticlesUnlitTemplateMaterial.HasProperty("_Blend"))
+                        urpParticlesUnlitTemplateMaterial.SetFloat("_Blend", 0f);
+                    if (urpParticlesUnlitTemplateMaterial.HasProperty("_SrcBlend"))
+                        urpParticlesUnlitTemplateMaterial.SetFloat("_SrcBlend", (float)UnityEngine.Rendering.BlendMode.SrcAlpha);
+                    if (urpParticlesUnlitTemplateMaterial.HasProperty("_DstBlend"))
+                        urpParticlesUnlitTemplateMaterial.SetFloat("_DstBlend", (float)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha);
+                    if (urpParticlesUnlitTemplateMaterial.HasProperty("_ZWrite"))
+                        urpParticlesUnlitTemplateMaterial.SetFloat("_ZWrite", 0f);
+                    urpParticlesUnlitTemplateMaterial.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
+                    urpParticlesUnlitTemplateMaterial.renderQueue = (int)UnityEngine.Rendering.RenderQueue.Transparent;
+                    if (isPersistentAsset) UnityEditor.EditorUtility.SetDirty(urpParticlesUnlitTemplateMaterial);
                 }
             }
         }

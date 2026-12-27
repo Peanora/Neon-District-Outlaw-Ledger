@@ -64,6 +64,17 @@ namespace NeonDistrict.Gameplay.Vehicles
         private bool _handbrakeHeld;
         private bool _nitroHeld;
 
+        // Base specs (captured on Initialize so upgrades apply idempotently)
+        private int _baseMaxDurability = 100;
+        private float _baseNitroCapacity = 50f;
+        private float _baseAcceleration = 12f;
+        private float _baseNitroBoostMultiplier = 1.35f;
+        private bool _baseStatsCaptured;
+
+        // Upgrade & insurance runtime state
+        private VehicleUpgradeAndInsuranceState _upgradeState = new VehicleUpgradeAndInsuranceState();
+        private float _impactDamageMultiplier = 1.0f;
+
         // Simulation state
         private float _nitroCurrent;
         private int _durability = 100;
@@ -85,9 +96,15 @@ namespace NeonDistrict.Gameplay.Vehicles
         public float Acceleration => acceleration;
         public float Handling => handling;
         public float NitroCapacity => nitroCapacity;
+        public float NitroBoostMultiplier => nitroBoostMultiplier;
         public float NitroCurrent => _nitroCurrent;
         public int Durability => _durability;
         public int MaxDurability => _maxDurability;
+        public float ImpactDamageMultiplier => _impactDamageMultiplier;
+        public VehicleUpgradeAndInsuranceState UpgradeState => _upgradeState;
+        public bool HasArmorReinforcement => _upgradeState != null && _upgradeState.HasArmorReinforcement;
+        public bool HasNitroExpansion => _upgradeState != null && _upgradeState.HasNitroExpansion;
+        public bool HasVehicleInsurance => _upgradeState != null && _upgradeState.HasVehicleInsurance;
         public VehicleState CurrentState => _currentState;
         public bool IsPlayerControlled => _isPlayerControlled;
         public bool IsDrifting { get; private set; }
@@ -138,8 +155,94 @@ namespace NeonDistrict.Gameplay.Vehicles
             _currentState = initialState;
 
             ConfigurePhysicsBody();
+            CaptureBaseStats();
             ConfigureClassVisualFeedback();
             SyncFromRegistry();
+        }
+
+        private void CaptureBaseStats()
+        {
+            _baseMaxDurability = Mathf.Max(1, _maxDurability);
+            _baseNitroCapacity = Mathf.Max(10f, nitroCapacity);
+            _baseAcceleration = Mathf.Max(4f, acceleration);
+            _baseNitroBoostMultiplier = Mathf.Max(1.05f, nitroBoostMultiplier);
+            _baseStatsCaptured = true;
+        }
+
+        public void ApplyUpgradeState(VehicleUpgradeAndInsuranceState state)
+        {
+            if (!_baseStatsCaptured)
+            {
+                CaptureBaseStats();
+            }
+
+            _upgradeState = state != null ? state.Clone() : new VehicleUpgradeAndInsuranceState();
+
+            int prevMaxDurability = _maxDurability;
+            float prevNitroCapacity = nitroCapacity;
+
+            VehicleRecord registryRec = null;
+            bool hasRegistryRec = _registry != null && !string.IsNullOrEmpty(vehicleId) &&
+                _registry.TryGetVehicle(vehicleId, out registryRec);
+
+            if (_upgradeState.HasArmorReinforcement)
+            {
+                int armorLevel = Mathf.Max(1, _upgradeState.ArmorUpgradeLevel);
+                int computedMax = _baseMaxDurability
+                    + Mathf.RoundToInt(_baseMaxDurability * 0.40f * armorLevel)
+                    + 40 * armorLevel;
+                _maxDurability = hasRegistryRec && registryRec.MaxDurability > _baseMaxDurability
+                    ? registryRec.MaxDurability
+                    : computedMax;
+                _impactDamageMultiplier = Mathf.Clamp(1.0f - 0.35f * armorLevel, 0.45f, 1.0f);
+            }
+            else
+            {
+                _maxDurability = _baseMaxDurability;
+                _impactDamageMultiplier = 1.0f;
+            }
+
+            if (_maxDurability > prevMaxDurability && _durability > 0)
+            {
+                _durability = Mathf.Clamp(_durability + (_maxDurability - prevMaxDurability), 0, _maxDurability);
+            }
+            else
+            {
+                _durability = Mathf.Clamp(_durability, 0, _maxDurability);
+            }
+
+            if (_upgradeState.HasNitroExpansion)
+            {
+                int nitroLevel = Mathf.Max(1, _upgradeState.NitroUpgradeLevel);
+                float bonusNitro = _upgradeState.BonusNitroCapacity > 0.01
+                    ? (float)_upgradeState.BonusNitroCapacity
+                    : (_baseNitroCapacity * 0.50f * nitroLevel + 30f * nitroLevel);
+                nitroCapacity = hasRegistryRec && registryRec.NitroCapacity > _baseNitroCapacity + 0.01
+                    ? (float)registryRec.NitroCapacity
+                    : _baseNitroCapacity + bonusNitro;
+                acceleration = _baseAcceleration * (1.0f + 0.15f * nitroLevel);
+                nitroBoostMultiplier = _baseNitroBoostMultiplier + 0.18f * nitroLevel;
+            }
+            else
+            {
+                nitroCapacity = _baseNitroCapacity;
+                acceleration = _baseAcceleration;
+                nitroBoostMultiplier = _baseNitroBoostMultiplier;
+            }
+
+            if (nitroCapacity > prevNitroCapacity)
+            {
+                _nitroCurrent = Mathf.Min(nitroCapacity, _nitroCurrent + (nitroCapacity - prevNitroCapacity));
+            }
+            else
+            {
+                _nitroCurrent = Mathf.Min(nitroCapacity, _nitroCurrent);
+            }
+
+            if (_maxDurability != prevMaxDurability)
+            {
+                OnDurabilityChanged?.Invoke(this, _durability, _maxDurability);
+            }
         }
 
         private void ConfigurePhysicsBody()
@@ -232,9 +335,10 @@ namespace NeonDistrict.Gameplay.Vehicles
             if (_registry == null || string.IsNullOrEmpty(vehicleId)) return;
             if (_registry.TryGetVehicle(vehicleId, out var rec))
             {
+                ApplyUpgradeState(rec.Upgrades);
                 _currentState = rec.State;
-                _durability = rec.Durability;
                 _maxDurability = Mathf.Max(1, rec.MaxDurability);
+                _durability = Mathf.Clamp(rec.Durability, 0, _maxDurability);
 
                 if (!rec.CanDrive && _isPlayerControlled)
                 {
@@ -319,10 +423,14 @@ namespace NeonDistrict.Gameplay.Vehicles
         {
             if (damageAmount <= 0) return;
 
+            int effectiveDamage = HasArmorReinforcement
+                ? Mathf.Max(1, Mathf.RoundToInt(damageAmount * _impactDamageMultiplier))
+                : damageAmount;
+
             int prevDurability = _durability;
             if (_registry != null && _registry.IsOwned(vehicleId))
             {
-                var res = _registry.ApplyDamage(vehicleId, damageAmount, reason);
+                var res = _registry.ApplyDamage(vehicleId, effectiveDamage, reason);
                 if (res.Ok && res.Vehicle != null)
                 {
                     _durability = res.Vehicle.Durability;
@@ -331,7 +439,7 @@ namespace NeonDistrict.Gameplay.Vehicles
             }
             else
             {
-                _durability = Mathf.Clamp(_durability - damageAmount, 0, _maxDurability);
+                _durability = Mathf.Clamp(_durability - effectiveDamage, 0, _maxDurability);
                 if (_durability == 0 && _currentState != VehicleState.PoliceImpounded)
                 {
                     _currentState = VehicleState.DamagedNeedsRepair;

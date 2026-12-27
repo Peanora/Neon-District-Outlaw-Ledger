@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using NeonDistrict.Core.Models;
 using NeonDistrict.Gameplay.Core;
 using NeonDistrict.UI.Screens;
+using NeonDistrict.World;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.UI;
@@ -82,10 +84,13 @@ namespace NeonDistrict.UI.Core
         public bool IsCursorLocked => DesiredCursorLockMode == CursorLockMode.Locked;
         public bool IsGameplayInputEnabled => CurrentState == UiScreenState.GameplayHud && !IsAuditOverlayVisible;
         public UserSettingsData CurrentSettings => _settings;
+        public WeatherMode CurrentWeatherMode { get; private set; } = WeatherMode.ClearDusk;
 
         public event Action<UiScreenState, UiScreenState> OnScreenStateChanged;
         public event Action<bool> OnAuditOverlayToggled;
         public event Action<UserSettingsData> OnSettingsUpdated;
+        public event Action OnWeatherToggleRequested;
+        public event Action<WeatherMode> OnWeatherModeChanged;
 
         public static UiStateMachineController CreateOrAttach(
             RuntimeFocusState focusState = null,
@@ -147,6 +152,12 @@ namespace NeonDistrict.UI.Core
             {
                 AuditOverlayRoot.SetActive(false);
             }
+
+            if (DynamicWeatherLightingController.Instance != null)
+            {
+                CurrentWeatherMode = DynamicWeatherLightingController.Instance.TargetMode;
+            }
+            SyncWeatherVisuals(CurrentWeatherMode);
 
             TransitionTo(initialState, force: true);
         }
@@ -299,6 +310,42 @@ namespace NeonDistrict.UI.Core
             TransitionTo(UiScreenState.GameplayHud);
         }
 
+        public WeatherMode RequestWeatherToggle()
+        {
+            WeatherMode next = CurrentWeatherMode == WeatherMode.ClearDusk
+                ? WeatherMode.NeonRainyNight
+                : WeatherMode.ClearDusk;
+            return RequestWeatherMode(next);
+        }
+
+        public WeatherMode RequestWeatherMode(WeatherMode mode)
+        {
+            CurrentWeatherMode = mode;
+
+            var weatherCtrl = DynamicWeatherLightingController.Instance;
+            if (weatherCtrl != null)
+            {
+                weatherCtrl.SetWeather(mode);
+            }
+
+            SyncWeatherVisuals(mode);
+            _audioController?.PlayUiToggle();
+            OnWeatherToggleRequested?.Invoke();
+            OnWeatherModeChanged?.Invoke(mode);
+            return mode;
+        }
+
+        public void SyncWeatherVisuals(WeatherMode mode)
+        {
+            CurrentWeatherMode = mode;
+            GameplayHud?.SetWeatherMode(mode);
+            PauseMenu?.SetWeatherMode(mode, notify: false);
+            if (TryGetPanel(UiScreenState.GarageAndLoadout, out var panel) && panel is GarageImpoundPanel garage)
+            {
+                garage.SyncWeatherModeDisplay(mode);
+            }
+        }
+
         public int GetVisibleScreenCount()
         {
             int count = 0;
@@ -338,6 +385,12 @@ namespace NeonDistrict.UI.Core
 
             if (IsAuditOverlayVisible || CurrentState == UiScreenState.MainMenu || CurrentState == UiScreenState.PauseMenu)
             {
+                return;
+            }
+
+            if (kb.f6Key.wasPressedThisFrame)
+            {
+                RequestWeatherToggle();
                 return;
             }
 
@@ -404,6 +457,7 @@ namespace NeonDistrict.UI.Core
             PauseMenu.OnResumeRequested += () => TransitionTo(UiScreenState.GameplayHud);
             PauseMenu.OnReturnToMainMenuRequested += () => TransitionTo(UiScreenState.MainMenu);
             PauseMenu.OnSettingsChanged += HandleSettingsChanged;
+            PauseMenu.OnWeatherModeRequested += mode => RequestWeatherMode(mode);
             _panels[UiScreenState.PauseMenu] = PauseMenu;
 
             _panels[UiScreenState.TacticalMapAndContracts] = new TerminalShellPanel(

@@ -72,7 +72,13 @@ namespace NeonDistrict.Editor
                 catalog.skyboxPanoramicTemplateMaterial.shader.name == "Skybox/Panoramic";
             bool litMatOk = catalog.urpLitTemplateMaterial.shader == catalog.urpLitShader;
             bool emMatOk = catalog.urpEmissiveTemplateMaterial.shader == catalog.urpLitShader;
-            return urpOk && skyOk && litMatOk && emMatOk;
+            bool particleShaderOk =
+                catalog.urpParticlesUnlitShader.name == "Universal Render Pipeline/Particles/Unlit" ||
+                catalog.urpParticlesUnlitShader.name == "Particles/Standard Unlit" ||
+                catalog.urpParticlesUnlitShader.name == "Universal Render Pipeline/Lit";
+            bool particleMatOk = catalog.urpParticlesUnlitTemplateMaterial.shader == catalog.urpParticlesUnlitShader;
+            bool rainAudioOk = catalog.rainAmbienceClip != null;
+            return urpOk && skyOk && litMatOk && emMatOk && particleShaderOk && particleMatOk && rainAudioOk;
         }
 
         public static void BakeCatalogBatch()
@@ -128,6 +134,7 @@ namespace NeonDistrict.Editor
             if (catalog.urpLitTemplateMaterial != null) EditorUtility.SetDirty(catalog.urpLitTemplateMaterial);
             if (catalog.urpEmissiveTemplateMaterial != null) EditorUtility.SetDirty(catalog.urpEmissiveTemplateMaterial);
             if (catalog.skyboxPanoramicTemplateMaterial != null) EditorUtility.SetDirty(catalog.skyboxPanoramicTemplateMaterial);
+            if (catalog.urpParticlesUnlitTemplateMaterial != null) EditorUtility.SetDirty(catalog.urpParticlesUnlitTemplateMaterial);
 
             AssetDatabase.SaveAssets();
             AssetDatabase.ImportAsset(RealisticAssetPaths.CatalogAssetPath, ImportAssetOptions.ForceUpdate);
@@ -206,7 +213,8 @@ namespace NeonDistrict.Editor
 
                 return !content.Contains("Template_URP_Lit") ||
                        !content.Contains("Template_URP_Emissive") ||
-                       !content.Contains("Template_Skybox_Panoramic");
+                       !content.Contains("Template_Skybox_Panoramic") ||
+                       !content.Contains("Template_URP_Particle");
             }
             catch
             {

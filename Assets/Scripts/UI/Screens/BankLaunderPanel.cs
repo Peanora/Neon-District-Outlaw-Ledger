@@ -22,6 +22,9 @@ namespace NeonDistrict.UI.Screens
         public readonly int BaseCooldownSeconds;
         public readonly float CooldownRemainingSeconds;
         public readonly bool IsFactionUnlocked;
+        public readonly CityAlertLevel AlertLevel;
+        public readonly string AlertDisplayName;
+        public readonly double AlertFeeSurcharge;
 
         public LaunderQuote(
             string channelId,
@@ -34,7 +37,10 @@ namespace NeonDistrict.UI.Screens
             AccountType targetAccount,
             int baseCooldownSeconds,
             float cooldownRemainingSeconds,
-            bool isFactionUnlocked)
+            bool isFactionUnlocked,
+            CityAlertLevel alertLevel = CityAlertLevel.Low,
+            string alertDisplayName = "低警戒",
+            double alertFeeSurcharge = 0.0)
         {
             ChannelId = channelId;
             ChannelName = channelName;
@@ -47,6 +53,9 @@ namespace NeonDistrict.UI.Screens
             BaseCooldownSeconds = baseCooldownSeconds;
             CooldownRemainingSeconds = cooldownRemainingSeconds;
             IsFactionUnlocked = isFactionUnlocked;
+            AlertLevel = alertLevel;
+            AlertDisplayName = string.IsNullOrWhiteSpace(alertDisplayName) ? "低警戒" : alertDisplayName;
+            AlertFeeSurcharge = alertFeeSurcharge;
         }
     }
 
@@ -68,6 +77,7 @@ namespace NeonDistrict.UI.Screens
         private UiStateMachineController _uiController;
         private Transform _channelsRoot;
         private Text _accountsText;
+        private Text _alertTaxBannerText;
         private Text _transferAmountText;
         private Text _launderQuoteText;
         private Text _ledgerBodyText;
@@ -97,6 +107,7 @@ namespace NeonDistrict.UI.Screens
         public int TotalPages { get; private set; } = 1;
 
         public string StatusMessage => _statusText != null ? _statusText.text : string.Empty;
+        public string DisplayedAlertTaxNotice => _alertTaxBannerText != null ? _alertTaxBannerText.text : string.Empty;
         public string DisplayedQuoteText => _launderQuoteText != null ? _launderQuoteText.text : string.Empty;
         public string DisplayedLedgerPageText => _ledgerBodyText != null ? _ledgerBodyText.text : string.Empty;
         public string DisplayedPageIndicator => _pageIndicatorText != null ? _pageIndicatorText.text : string.Empty;
@@ -198,9 +209,14 @@ namespace NeonDistrict.UI.Screens
 
             int wanted = _session.Combat.WantedLevel;
             long gross = Math.Max(0, SelectedLaunderAmount);
-            double rawRate = ch.BaseFeeRate + wanted * ch.WantedSurchargePerStar;
-            double effRate = Math.Max(0.0, Math.Min(ch.MaxFeeRate, Math.Min(1.0, rawRate)));
-            long fee = gross > 0 ? _session.Ledger.CalculateLaunderFee(gross, wanted, ch.Id) : 0;
+            var alertState = _session.GetCityAlertState();
+            CityAlertLevel alertLevel = alertState != null ? alertState.Level : CityAlertLevel.Low;
+            string alertName = alertState != null && !string.IsNullOrWhiteSpace(alertState.DisplayName)
+                ? alertState.DisplayName
+                : FormatAlertLevel(alertLevel);
+            double alertSurcharge = alertState != null ? alertState.BlackMarketFeeSurcharge : 0.0;
+            double effRate = _session.GetEffectiveBlackMarketFeeRate(ch.Id);
+            long fee = gross > 0 ? _session.Ledger.CalculateLaunderFee(gross, wanted, ch.Id, alertSurcharge) : 0;
             long net = Math.Max(0, gross - fee);
             float cdRem = GetChannelCooldownRemaining(ch.Id);
             bool unlocked = IsChannelFactionUnlocked(ch);
@@ -216,7 +232,10 @@ namespace NeonDistrict.UI.Screens
                 ch.TargetAccount,
                 ch.CooldownSeconds,
                 cdRem,
-                unlocked);
+                unlocked,
+                alertLevel,
+                alertName,
+                alertSurcharge);
         }
 
         public LedgerResult DepositCashToBank(long? overrideAmount = null, string idempotencyKey = null)
@@ -308,11 +327,13 @@ namespace NeonDistrict.UI.Screens
             }
 
             int wanted = _session.Combat.WantedLevel;
+            var alertState = _session.GetCityAlertState();
+            CityAlertLevel alertLevel = alertState != null ? alertState.Level : CityAlertLevel.Low;
             string key = string.IsNullOrWhiteSpace(idempotencyKey)
-                ? ResolveBurstIdempotencyKey($"launder:{ch.Id}:{amt}:{wanted}:{_session.Ledger.Dirty}")
+                ? ResolveBurstIdempotencyKey($"launder:{ch.Id}:{amt}:{wanted}:{alertLevel}:{_session.Ledger.Dirty}")
                 : idempotencyKey;
 
-            var res = _session.Ledger.LaunderDirtyMoney(amt, wanted, ch.Id, key, $"通过 {ch.DisplayName} 洗钱结算");
+            var res = _session.LaunderDirtyMoney(amt, wanted, ch.Id, key, $"通过 {ch.DisplayName} 洗钱结算");
             LastOperationWasReplay = res.IsIdempotentReplay;
 
             if (res.Ok)
@@ -378,6 +399,8 @@ namespace NeonDistrict.UI.Screens
             _accountsText.text =
                 $"现金 ¥{acc.Cash:N0}   |   合法银行 ¥{acc.Bank:N0}   |   未清洗黑钱 ¥{acc.Dirty:N0}   |   托管保证金 ¥{acc.Escrow:N0}   |   总资产 ¥{acc.TotalAssets:N0}";
 
+            RefreshAlertTaxBanner();
+
             _transferAmountText.text = $"当前互转金额：¥{SelectedTransferAmount:N0}";
             _depositBtn.interactable = acc.Cash >= SelectedTransferAmount;
             _withdrawBtn.interactable = acc.Bank >= SelectedTransferAmount;
@@ -404,15 +427,46 @@ namespace NeonDistrict.UI.Screens
             RefreshLedgerPage();
         }
 
+        private void RefreshAlertTaxBanner()
+        {
+            if (_alertTaxBannerText == null || _session == null) return;
+            var alert = _session.GetCityAlertState();
+            CityAlertLevel level = alert != null ? alert.Level : CityAlertLevel.Low;
+            string alertName = alert != null && !string.IsNullOrWhiteSpace(alert.DisplayName)
+                ? alert.DisplayName
+                : FormatAlertLevel(level);
+            double surchargePct = (alert != null ? alert.BlackMarketFeeSurcharge : 0.0) * 100.0;
+            int crimeScore = alert != null ? alert.RecentCrimeScore : 0;
+            int peakWanted = alert != null ? alert.PeakWantedLevel : 0;
+
+            if (surchargePct > 0.01)
+            {
+                _alertTaxBannerText.text =
+                    $"街区警戒：【{alertName}】 | 黑市动态税率上浮 +{surchargePct:F0}%（原因：近期犯罪热度 {crimeScore} / 通缉峰值 ★{peakWanted}，警方严查地下资金通道）";
+                _alertTaxBannerText.color = level == CityAlertLevel.Lockdown
+                    ? ChineseUiStyleFactory.AccentCrimson
+                    : ChineseUiStyleFactory.AccentAmber;
+            }
+            else
+            {
+                _alertTaxBannerText.text =
+                    $"街区警戒：【{alertName}】 | 黑市动态税率附加 +0%（当前街区治安平稳，按渠道基础费率与通缉星级计费）";
+                _alertTaxBannerText.color = ChineseUiStyleFactory.AccentEmerald;
+            }
+        }
+
         private void RefreshQuoteDisplay()
         {
             var q = GetCurrentLaunderQuote();
             var acc = _session.Ledger.GetSnapshot();
             string targetZh = q.TargetAccount == AccountType.Bank ? "合法银行" : "随身现金";
             string cdStr = q.CooldownRemainingSeconds > 0.01f ? $"冷却中 ({q.CooldownRemainingSeconds:F1}s)" : $"就绪 (单次冷却 {q.BaseCooldownSeconds}s)";
+            string alertPart = q.AlertFeeSurcharge > 0.0001
+                ? $"  |  警戒【{q.AlertDisplayName}】附加 +{q.AlertFeeSurcharge * 100.0:F0}%"
+                : $"  |  警戒【{q.AlertDisplayName}】(+0%)";
 
             _launderQuoteText.text =
-                $"<b>洗钱试算 [{q.ChannelName}]</b>  |  当前通缉：★{q.WantedLevel}\n" +
+                $"<b>洗钱试算 [{q.ChannelName}]</b>  |  当前通缉：★{q.WantedLevel}{alertPart}\n" +
                 $"转换黑钱 ¥{q.GrossAmount:N0}  |  实时费率 {q.EffectiveFeeRate * 100.0:F1}%  |  手续费 ¥{q.EstimatedFee:N0}  |  预计净入账 {targetZh} ¥{q.EstimatedNet:N0}\n" +
                 $"通道状态：{cdStr}";
 
@@ -487,6 +541,9 @@ namespace NeonDistrict.UI.Screens
 
             _accountsText = ChineseUiStyleFactory.CreateText("Accounts", modal, string.Empty, 15, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft, FontStyle.Bold);
             _accountsText.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
+
+            _alertTaxBannerText = ChineseUiStyleFactory.CreateText("AlertTaxBanner", modal, string.Empty, 13, ChineseUiStyleFactory.AccentEmerald, TextAnchor.MiddleLeft, FontStyle.Bold);
+            _alertTaxBannerText.gameObject.AddComponent<LayoutElement>().minHeight = 22f;
 
             var body = new GameObject("Body", typeof(RectTransform), typeof(HorizontalLayoutGroup));
             body.transform.SetParent(modal, false);
@@ -694,7 +751,21 @@ namespace NeonDistrict.UI.Screens
                 case TransactionPurpose.AtmDeposit: return "ATM存入";
                 case TransactionPurpose.AtmWithdraw: return "ATM取现";
                 case TransactionPurpose.Launder: return "黑钱清洗";
+                case TransactionPurpose.VehicleUpgrade: return "载具改装";
+                case TransactionPurpose.VehicleInsurancePremium: return "车辆保费";
+                case TransactionPurpose.VehicleInsuranceClaim: return "保险理赔";
                 default: return "通用";
+            }
+        }
+
+        private static string FormatAlertLevel(CityAlertLevel level)
+        {
+            switch (level)
+            {
+                case CityAlertLevel.Medium: return "中警戒";
+                case CityAlertLevel.High: return "高警戒";
+                case CityAlertLevel.Lockdown: return "戒严";
+                default: return "低警戒";
             }
         }
 

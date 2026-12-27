@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using NeonDistrict.Core;
+using NeonDistrict.Core.Contracts;
 using NeonDistrict.Core.Economy;
+using NeonDistrict.Core.Models;
 using NeonDistrict.Gameplay.Player;
 using NeonDistrict.UI.Core;
 using NeonDistrict.World;
@@ -22,6 +25,7 @@ namespace NeonDistrict.UI.Screens
         private ThirdPersonPlayerRig _boundPlayer;
         private WorldBuildResult _boundWorld;
         private AccountLedger _boundLedger;
+        private GameDomainSession _boundSession;
         private bool _built;
         private bool _onboardingDismissed;
 
@@ -32,7 +36,7 @@ namespace NeonDistrict.UI.Screens
         private Text _districtNameText;
         private Text _waypointDistanceText;
 
-        // Top-right: Accounts & Wanted
+        // Top-right: Accounts, Wanted, City Alert & Weather
         private Text _cashText;
         private Text _bankText;
         private Text _dirtyText;
@@ -40,12 +44,16 @@ namespace NeonDistrict.UI.Screens
         private Text _wantedStatusText;
         private Image _wantedDecayFill;
         private GameObject _wantedDecayBarRoot;
+        private Text _cityAlertBadgeText;
+        private Text _blackMarketTaxText;
+        private Text _weatherStatusText;
 
         // Contract tracker
         private GameObject _contractCardRoot;
         private Text _contractTitleText;
         private Text _contractStageText;
         private Text _contractObjectiveText;
+        private Text _garageHeistProgressText;
         private Text _contractTimerText;
 
         // Bottom-left: Vitals & Onboarding
@@ -90,6 +98,10 @@ namespace NeonDistrict.UI.Screens
         public string DisplayedContextPrompt => _contextActionText != null ? _contextActionText.text : string.Empty;
         public string DisplayedContextKey => _contextKeyText != null ? _contextKeyText.text : string.Empty;
         public string DisplayedDistrictName => _districtNameText != null ? _districtNameText.text : string.Empty;
+        public string DisplayedCityAlertBadge => _cityAlertBadgeText != null ? _cityAlertBadgeText.text : string.Empty;
+        public string DisplayedBlackMarketTaxSummary => _blackMarketTaxText != null ? _blackMarketTaxText.text : string.Empty;
+        public string DisplayedWeatherSummary => _weatherStatusText != null ? _weatherStatusText.text : string.Empty;
+        public string DisplayedGarageHeistProgress => _garageHeistProgressText != null ? _garageHeistProgressText.text : string.Empty;
 
         public void Initialize(Transform parent)
         {
@@ -111,11 +123,26 @@ namespace NeonDistrict.UI.Screens
             ApplySnapshot(_snapshot);
         }
 
-        public void BindRuntimeContext(ThirdPersonPlayerRig playerRig, WorldBuildResult worldResult, AccountLedger ledger = null)
+        public void BindRuntimeContext(
+            ThirdPersonPlayerRig playerRig,
+            WorldBuildResult worldResult,
+            AccountLedger ledger = null,
+            GameDomainSession session = null)
         {
             _boundPlayer = playerRig;
             _boundWorld = worldResult;
             _boundLedger = ledger;
+            _boundSession = session;
+        }
+
+        public void SetWeatherMode(WeatherMode mode)
+        {
+            _snapshot.CurrentWeatherMode = mode;
+            _snapshot.WeatherDisplayName = FormatWeatherMode(mode);
+            if (_built)
+            {
+                ApplyWeatherAndAlertDisplay(_snapshot);
+            }
         }
 
         public void SetOnboardingVisible(bool visible)
@@ -196,6 +223,16 @@ namespace NeonDistrict.UI.Screens
                 _contractTitleText.text = snapshot.ContractTitle;
                 _contractStageText.text = $"阶段：{snapshot.ContractStageLabel}";
                 _contractObjectiveText.text = snapshot.ContractObjective;
+
+                bool showGarageHeist = snapshot.IsGarageHeistActive || snapshot.GarageHeistStage != GarageHeistStage.None;
+                if (_garageHeistProgressText != null)
+                {
+                    _garageHeistProgressText.gameObject.SetActive(showGarageHeist);
+                    _garageHeistProgressText.text = showGarageHeist
+                        ? FormatGarageHeistProgress(snapshot.GarageHeistStage)
+                        : string.Empty;
+                }
+
                 int totalSec = Mathf.Max(0, Mathf.CeilToInt(snapshot.ContractRemainingSeconds));
                 _contractTimerText.text = snapshot.ContractRemainingSeconds > 0f
                     ? $"剩余 {totalSec / 60:D2}:{totalSec % 60:D2}"
@@ -207,8 +244,15 @@ namespace NeonDistrict.UI.Screens
                 _contractTitleText.text = "暂无追踪合约";
                 _contractStageText.text = "待命";
                 _contractObjectiveText.text = "按 [M] 打开战术地图与合约板接取行动";
+                if (_garageHeistProgressText != null)
+                {
+                    _garageHeistProgressText.gameObject.SetActive(false);
+                    _garageHeistProgressText.text = string.Empty;
+                }
                 _contractTimerText.text = string.Empty;
             }
+
+            ApplyWeatherAndAlertDisplay(snapshot);
 
             // Driving Telemetry (auto-appear when driving)
             _drivingPanelRoot.SetActive(snapshot.IsDriving);
@@ -263,6 +307,35 @@ namespace NeonDistrict.UI.Screens
                 _snapshot.Bank = _boundLedger.Bank;
                 _snapshot.Dirty = _boundLedger.Dirty;
                 _snapshot.Escrow = _boundLedger.Escrow;
+                dirty = true;
+            }
+
+            if (_boundSession != null)
+            {
+                var alert = _boundSession.GetCityAlertState();
+                if (alert != null)
+                {
+                    _snapshot.CityAlertLevel = alert.Level;
+                    _snapshot.CityAlertDisplayName = string.IsNullOrWhiteSpace(alert.DisplayName)
+                        ? FormatCityAlertLevel(alert.Level)
+                        : alert.DisplayName;
+                    _snapshot.BlackMarketFeeSurcharge = alert.BlackMarketFeeSurcharge;
+                    _snapshot.RoadblockCount = alert.RoadblockCount;
+                }
+                _snapshot.EffectiveBlackMarketFeeRate = _boundSession.GetEffectiveBlackMarketFeeRate("safehouse_terminal");
+
+                var activeContract = _boundSession.Contracts?.ActiveContract;
+                _snapshot.IsGarageHeistActive = activeContract != null &&
+                    (activeContract.GarageHeistStage != GarageHeistStage.None ||
+                     string.Equals(activeContract.ContractId, ContractStateMachine.GarageHeistContractId, StringComparison.Ordinal));
+                _snapshot.GarageHeistStage = activeContract != null ? activeContract.GarageHeistStage : GarageHeistStage.None;
+
+                var weather = _boundSession.GetWeatherLightingState();
+                if (weather != null)
+                {
+                    _snapshot.CurrentWeatherMode = weather.Mode;
+                    _snapshot.WeatherDisplayName = FormatWeatherMode(weather.Mode);
+                }
                 dirty = true;
             }
 
@@ -363,8 +436,8 @@ namespace NeonDistrict.UI.Screens
             card.anchorMax = new Vector2(1f, 1f);
             card.pivot = new Vector2(1f, 1f);
             card.anchoredPosition = new Vector2(-20f, -20f);
-            card.sizeDelta = new Vector2(310f, 168f);
-            ChineseUiStyleFactory.AddVerticalLayout(card.gameObject, 12, 5f);
+            card.sizeDelta = new Vector2(336f, 232f);
+            ChineseUiStyleFactory.AddVerticalLayout(card.gameObject, 12, 4f);
 
             _cashText = ChineseUiStyleFactory.CreateText("CashText", card, "现金 ¥0", 16, ChineseUiStyleFactory.AccentEmerald, TextAnchor.MiddleRight, FontStyle.Bold);
             _cashText.rectTransform.sizeDelta = new Vector2(0f, 22f);
@@ -401,6 +474,15 @@ namespace NeonDistrict.UI.Screens
             var decayBar = ChineseUiStyleFactory.CreateProgressBar("WantedDecayBar", card, ChineseUiStyleFactory.AccentAmber, new Color(0.14f, 0.16f, 0.22f, 0.9f), out _wantedDecayFill, 8f);
             _wantedDecayBarRoot = decayBar.gameObject;
             _wantedDecayBarRoot.SetActive(false);
+
+            _cityAlertBadgeText = ChineseUiStyleFactory.CreateText("CityAlertBadge", card, "街区警戒：【低警戒】", 14, ChineseUiStyleFactory.AccentEmerald, TextAnchor.MiddleRight, FontStyle.Bold);
+            _cityAlertBadgeText.rectTransform.sizeDelta = new Vector2(0f, 20f);
+
+            _blackMarketTaxText = ChineseUiStyleFactory.CreateText("BlackMarketTax", card, "黑市动态税率：15% (+0% 警戒附加)", 12, ChineseUiStyleFactory.TextSecondary, TextAnchor.MiddleRight);
+            _blackMarketTaxText.rectTransform.sizeDelta = new Vector2(0f, 18f);
+
+            _weatherStatusText = ChineseUiStyleFactory.CreateText("WeatherStatus", card, "大气模式：晴朗黄昏  [F6 切换]", 12, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleRight);
+            _weatherStatusText.rectTransform.sizeDelta = new Vector2(0f, 18f);
         }
 
         private void BuildContractTracker()
@@ -410,7 +492,7 @@ namespace NeonDistrict.UI.Screens
             card.anchorMax = new Vector2(0f, 1f);
             card.pivot = new Vector2(0f, 1f);
             card.anchoredPosition = new Vector2(20f, -286f);
-            card.sizeDelta = new Vector2(290f, 114f);
+            card.sizeDelta = new Vector2(310f, 148f);
             ChineseUiStyleFactory.AddVerticalLayout(card.gameObject, 10, 4f);
 
             _contractTitleText = ChineseUiStyleFactory.CreateText("ContractTitle", card, "暂无追踪合约", 15, ChineseUiStyleFactory.AccentAmber, TextAnchor.MiddleLeft, FontStyle.Bold);
@@ -421,6 +503,10 @@ namespace NeonDistrict.UI.Screens
 
             _contractObjectiveText = ChineseUiStyleFactory.CreateText("ContractObjective", card, "按 [M] 打开合约板", 13, ChineseUiStyleFactory.TextPrimary, TextAnchor.UpperLeft);
             _contractObjectiveText.rectTransform.sizeDelta = new Vector2(0f, 34f);
+
+            _garageHeistProgressText = ChineseUiStyleFactory.CreateText("GarageHeistProgress", card, string.Empty, 12, ChineseUiStyleFactory.AccentEmerald, TextAnchor.UpperLeft);
+            _garageHeistProgressText.rectTransform.sizeDelta = new Vector2(0f, 32f);
+            _garageHeistProgressText.gameObject.SetActive(false);
 
             _contractTimerText = ChineseUiStyleFactory.CreateText("ContractTimer", card, string.Empty, 13, ChineseUiStyleFactory.AccentCrimson, TextAnchor.MiddleLeft, FontStyle.Bold);
             _contractTimerText.rectTransform.sizeDelta = new Vector2(0f, 18f);
@@ -530,7 +616,7 @@ namespace NeonDistrict.UI.Screens
             barRt.anchorMax = new Vector2(0.5f, 0f);
             barRt.pivot = new Vector2(0.5f, 0f);
             barRt.anchoredPosition = new Vector2(0f, 18f);
-            barRt.sizeDelta = new Vector2(720f, 36f);
+            barRt.sizeDelta = new Vector2(840f, 36f);
 
             var hLayout = bar.GetComponent<HorizontalLayoutGroup>();
             hLayout.spacing = 8f;
@@ -542,6 +628,7 @@ namespace NeonDistrict.UI.Screens
             AddShortcutChip(bar.transform, "Tab", "洗钱终端");
             AddShortcutChip(bar.transform, "G", "车库配装");
             AddShortcutChip(bar.transform, "B", "黑市声望");
+            AddShortcutChip(bar.transform, "F6", "切换天气");
             AddShortcutChip(bar.transform, "F9", "总账核查");
             AddShortcutChip(bar.transform, "ESC", "暂停");
         }
@@ -651,6 +738,91 @@ namespace NeonDistrict.UI.Screens
                 case RadarBlipKind.ContractObjective: return new Color(1f, 0.85f, 0.15f, 1f);
                 case RadarBlipKind.Vehicle: return new Color(0.75f, 0.85f, 1f, 1f);
                 default: return ChineseUiStyleFactory.AccentCyan;
+            }
+        }
+
+        private void ApplyWeatherAndAlertDisplay(HudSnapshot snapshot)
+        {
+            if (_cityAlertBadgeText != null)
+            {
+                string alertName = string.IsNullOrWhiteSpace(snapshot.CityAlertDisplayName)
+                    ? FormatCityAlertLevel(snapshot.CityAlertLevel)
+                    : snapshot.CityAlertDisplayName;
+                string roadblockSuffix = snapshot.RoadblockCount > 0 ? $" · 路障 {snapshot.RoadblockCount}" : string.Empty;
+                _cityAlertBadgeText.text = $"街区警戒：【{alertName}】{roadblockSuffix}";
+                _cityAlertBadgeText.color = GetCityAlertColor(snapshot.CityAlertLevel);
+            }
+
+            if (_blackMarketTaxText != null)
+            {
+                double effPct = snapshot.EffectiveBlackMarketFeeRate * 100.0;
+                double addPct = snapshot.BlackMarketFeeSurcharge * 100.0;
+                string restrictHint = snapshot.CityAlertLevel >= CityAlertLevel.High ? " · 高危限购" : string.Empty;
+                _blackMarketTaxText.text = $"黑市动态税率：{effPct:F0}% (+{addPct:F0}% 警戒附加){restrictHint}";
+                _blackMarketTaxText.color = snapshot.CityAlertLevel >= CityAlertLevel.High
+                    ? ChineseUiStyleFactory.AccentAmber
+                    : ChineseUiStyleFactory.TextSecondary;
+            }
+
+            if (_weatherStatusText != null)
+            {
+                string weatherName = string.IsNullOrWhiteSpace(snapshot.WeatherDisplayName)
+                    ? FormatWeatherMode(snapshot.CurrentWeatherMode)
+                    : snapshot.WeatherDisplayName;
+                _weatherStatusText.text = $"大气模式：{weatherName}  [F6 切换]";
+                _weatherStatusText.color = snapshot.CurrentWeatherMode == WeatherMode.NeonRainyNight
+                    ? ChineseUiStyleFactory.AccentCyan
+                    : ChineseUiStyleFactory.AccentAmber;
+            }
+        }
+
+        private static string FormatCityAlertLevel(CityAlertLevel level)
+        {
+            switch (level)
+            {
+                case CityAlertLevel.Medium: return "中警戒";
+                case CityAlertLevel.High: return "高警戒";
+                case CityAlertLevel.Lockdown: return "戒严";
+                default: return "低警戒";
+            }
+        }
+
+        private static Color GetCityAlertColor(CityAlertLevel level)
+        {
+            switch (level)
+            {
+                case CityAlertLevel.Medium: return ChineseUiStyleFactory.AccentAmber;
+                case CityAlertLevel.High: return new Color(0.98f, 0.45f, 0.12f, 1f);
+                case CityAlertLevel.Lockdown: return ChineseUiStyleFactory.AccentCrimson;
+                default: return ChineseUiStyleFactory.AccentEmerald;
+            }
+        }
+
+        private static string FormatWeatherMode(WeatherMode mode)
+        {
+            return mode == WeatherMode.NeonRainyNight ? "霓虹雨夜" : "晴朗黄昏";
+        }
+
+        private static string FormatGarageHeistProgress(GarageHeistStage stage)
+        {
+            switch (stage)
+            {
+                case GarageHeistStage.PowerSabotage:
+                    return "劫案进度(1/4)：[1]断电/干扰安保 ▶ [2]破拆卷帘门 → [3]冲破路障 → [4]安全屋交车";
+                case GarageHeistStage.BreachRollerDoor:
+                    return "劫案进度(2/4)：[1]断电✓ → [2]破拆车库卷帘门 ▶ [3]冲破路障 → [4]安全屋交车";
+                case GarageHeistStage.BreakoutRoadblock:
+                    return "劫案进度(3/4)：[1]断电✓ → [2]破拆✓ → [3]冲破警方路障 ▶ [4]安全屋交车";
+                case GarageHeistStage.SafehouseDelivery:
+                    return "劫案进度(4/4)：[1]断电✓ → [2]破拆✓ → [3]冲卡✓ → [4]安全屋交车结算 ▶";
+                case GarageHeistStage.Completed:
+                    return "劫案进度(4/4)：黑市车库劫案已完成交车结算";
+                case GarageHeistStage.Aborted:
+                    return "劫案状态：已中途放弃并完成保证金/声望清算";
+                case GarageHeistStage.Failed:
+                    return "劫案状态：目标载具损毁或行动失败";
+                default:
+                    return string.Empty;
             }
         }
 

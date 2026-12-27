@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using NeonDistrict.Core.Combat;
+using NeonDistrict.Core.Models;
 using NeonDistrict.Gameplay.Combat;
 using NeonDistrict.Gameplay.Core;
 using NeonDistrict.Gameplay.Player;
@@ -69,8 +70,12 @@ namespace NeonDistrict.Gameplay.Wanted
         private int _unitSerial;
         private int _lastKnownWantedLevel;
         private bool _lastSightState;
+        private CityAlertLevel _cityAlertLevel = CityAlertLevel.Low;
+        private float _patrolDensityMultiplier = 1.0f;
 
         public int CurrentWantedLevel => _combatModel != null ? _combatModel.WantedLevel : 0;
+        public CityAlertLevel CurrentAlertLevel => _cityAlertLevel;
+        public float PatrolDensityMultiplier => _patrolDensityMultiplier;
         public double WantedCooldownRemaining => _combatModel != null ? _combatModel.WantedCooldownRemaining : 0.0;
         public bool IsPlayerInPoliceSight { get; private set; }
         public int ActivePoliceVehicleCount => _policeVehicles.Count;
@@ -130,6 +135,33 @@ namespace NeonDistrict.Gameplay.Wanted
         public void SetPoliceSightRange(float range)
         {
             policeSightRange = Mathf.Max(5f, range);
+        }
+
+        public void ApplyCityAlert(CityAlertLevel alertLevel, float patrolDensityMultiplier = -1f)
+        {
+            _cityAlertLevel = alertLevel;
+            if (patrolDensityMultiplier <= 0f)
+            {
+                switch (alertLevel)
+                {
+                    case CityAlertLevel.Medium: _patrolDensityMultiplier = 1.35f; break;
+                    case CityAlertLevel.High: _patrolDensityMultiplier = 1.75f; break;
+                    case CityAlertLevel.Lockdown: _patrolDensityMultiplier = 2.25f; break;
+                    default: _patrolDensityMultiplier = 1.0f; break;
+                }
+            }
+            else
+            {
+                _patrolDensityMultiplier = Mathf.Clamp(patrolDensityMultiplier, 0.5f, 4.0f);
+            }
+
+            ReconcilePursuitUnits();
+        }
+
+        public void SetPatrolDensityMultiplier(float multiplier)
+        {
+            _patrolDensityMultiplier = Mathf.Clamp(multiplier, 0.5f, 4.0f);
+            ReconcilePursuitUnits();
         }
 
         public int ReportStreetGunfire(Vector3 position, string weaponId = "")
@@ -240,7 +272,12 @@ namespace NeonDistrict.Gameplay.Wanted
             int wanted = _combatModel.WantedLevel;
             if (wanted <= 0)
             {
-                if (_policeVehicles.Count > 0 || _swatUnits.Count > 0)
+                if (GetAmbientAlertPatrolCount() > 0)
+                {
+                    ReconcilePursuitUnits();
+                    UpdatePoliceVehicles(dt, GetPlayerPosition(), isAmbientPatrol: true);
+                }
+                else if (_policeVehicles.Count > 0 || _swatUnits.Count > 0)
                 {
                     ClearAllPursuitUnits();
                 }
@@ -252,7 +289,7 @@ namespace NeonDistrict.Gameplay.Wanted
             ReconcilePursuitUnits();
 
             Vector3 playerPos = GetPlayerPosition();
-            UpdatePoliceVehicles(dt, playerPos);
+            UpdatePoliceVehicles(dt, playerPos, isAmbientPatrol: false);
             UpdateSwatUnits(dt, playerPos);
 
             bool inSight = EvaluatePoliceSight(playerPos);
@@ -284,13 +321,28 @@ namespace NeonDistrict.Gameplay.Wanted
             if (_combatModel == null || _pursuitRoot == null) return;
 
             int wanted = _combatModel.WantedLevel;
+            int targetPatrolCars;
+            int targetArmoredCars;
+            int targetSwat;
+
             if (wanted <= 0)
             {
-                ClearAllPursuitUnits();
-                return;
+                int ambientCars = GetAmbientAlertPatrolCount();
+                if (ambientCars <= 0)
+                {
+                    ClearAllPursuitUnits();
+                    return;
+                }
+
+                targetArmoredCars = _cityAlertLevel == CityAlertLevel.Lockdown ? 1 : 0;
+                targetPatrolCars = Mathf.Max(0, ambientCars - targetArmoredCars);
+                targetSwat = 0;
+            }
+            else
+            {
+                GetTargetUnitCounts(wanted, _cityAlertLevel, _patrolDensityMultiplier, out targetPatrolCars, out targetArmoredCars, out targetSwat);
             }
 
-            GetTargetUnitCounts(wanted, out int targetPatrolCars, out int targetArmoredCars, out int targetSwat);
             int totalTargetCars = targetPatrolCars + targetArmoredCars;
 
             // Trim excess vehicles if wanted level decreased
@@ -327,7 +379,26 @@ namespace NeonDistrict.Gameplay.Wanted
             }
         }
 
-        private static void GetTargetUnitCounts(int wantedStars, out int patrolCars, out int armoredCars, out int swat)
+        private int GetAmbientAlertPatrolCount()
+        {
+            if (_cityAlertLevel == CityAlertLevel.High)
+            {
+                return Mathf.Clamp(Mathf.CeilToInt(1.0f * _patrolDensityMultiplier), 2, 4);
+            }
+            if (_cityAlertLevel == CityAlertLevel.Lockdown)
+            {
+                return Mathf.Clamp(Mathf.CeilToInt(1.5f * _patrolDensityMultiplier), 3, 5);
+            }
+            return 0;
+        }
+
+        private static void GetTargetUnitCounts(
+            int wantedStars,
+            CityAlertLevel alertLevel,
+            float patrolDensityMultiplier,
+            out int patrolCars,
+            out int armoredCars,
+            out int swat)
         {
             switch (Mathf.Clamp(wantedStars, 1, 5))
             {
@@ -341,6 +412,17 @@ namespace NeonDistrict.Gameplay.Wanted
                     patrolCars = 2; armoredCars = 1; swat = 4; break;
                 default:
                     patrolCars = 2; armoredCars = 2; swat = 5; break;
+            }
+
+            float density = Mathf.Clamp(patrolDensityMultiplier, 0.5f, 4.0f);
+            if (density > 1.01f)
+            {
+                patrolCars = Mathf.Clamp(Mathf.CeilToInt(patrolCars * density), patrolCars, 4);
+            }
+
+            if (alertLevel == CityAlertLevel.Lockdown && armoredCars < 2)
+            {
+                armoredCars++;
             }
         }
 
@@ -359,15 +441,22 @@ namespace NeonDistrict.Gameplay.Wanted
 
             int dummyCount = 0;
             string unitId = $"PoliceCar_{++_unitSerial}";
-            GameObject go;
+            float initialYaw = angleDeg + 180f;
+
+            // Keep RootObject anchored at ground level (y = spawnPos.y) so per-frame ground snapping
+            // in UpdatePoliceVehicles preserves the model's vertical pivot offset without sinking into the road.
+            var root = new GameObject(unitId);
+            root.transform.SetParent(_pursuitRoot, false);
+            root.transform.SetPositionAndRotation(spawnPos, Quaternion.identity);
+
             if (prefab != null)
             {
-                go = NeonDistrictWorldBuilder.PlaceGroundedAsset(
+                NeonDistrictWorldBuilder.PlaceGroundedAsset(
                     prefab,
-                    _pursuitRoot,
-                    unitId,
+                    root.transform,
+                    $"{unitId}_Model",
                     spawnPos,
-                    angleDeg + 180f,
+                    0f,
                     armored ? 6.0f : 4.9f,
                     addBoxCollider: true,
                     addLodCulling: false,
@@ -375,26 +464,25 @@ namespace NeonDistrict.Gameplay.Wanted
             }
             else
             {
-                go = new GameObject(unitId);
-                go.transform.SetParent(_pursuitRoot, false);
-                go.transform.position = spawnPos;
-                var box = go.AddComponent<BoxCollider>();
+                var box = root.AddComponent<BoxCollider>();
                 box.size = new Vector3(2.1f, 1.6f, 4.8f);
                 box.center = new Vector3(0f, 0.8f, 0f);
             }
 
-            var redLight = CreateSirenLight(go.transform, "SirenLight_Red", new Vector3(-0.45f, 1.95f, 0f), new Color(1f, 0.12f, 0.12f));
-            var blueLight = CreateSirenLight(go.transform, "SirenLight_Blue", new Vector3(0.45f, 1.95f, 0f), new Color(0.15f, 0.45f, 1f));
+            root.transform.rotation = Quaternion.Euler(0f, initialYaw, 0f);
+
+            var redLight = CreateSirenLight(root.transform, "SirenLight_Red", new Vector3(-0.45f, 1.95f, 0f), new Color(1f, 0.12f, 0.12f));
+            var blueLight = CreateSirenLight(root.transform, "SirenLight_Blue", new Vector3(0.45f, 1.95f, 0f), new Color(0.15f, 0.45f, 1f));
 
             _policeVehicles.Add(new PoliceVehicleUnit
             {
                 UnitId = unitId,
-                RootObject = go,
+                RootObject = root,
                 IsArmored = armored,
                 MoveSpeed = armored ? 9.5f : 12.5f,
                 SurroundAngleDeg = angleDeg,
                 HalfExtents = halfExtents,
-                CurrentMoveDir = go.transform.forward,
+                CurrentMoveDir = root.transform.forward,
                 RedLight = redLight,
                 BlueLight = blueLight,
                 SirenPhase = index * 1.1f
@@ -533,20 +621,30 @@ namespace NeonDistrict.Gameplay.Wanted
             unit.HasPlayableGraph = true;
         }
 
-        private void UpdatePoliceVehicles(float dt, Vector3 playerPos)
+        private void UpdatePoliceVehicles(float dt, Vector3 playerPos, bool isAmbientPatrol = false)
         {
             for (int i = 0; i < _policeVehicles.Count; i++)
             {
                 var car = _policeVehicles[i];
                 if (car.RootObject == null) continue;
 
-                car.SirenPhase += dt * 7.5f;
+                car.SirenPhase += dt * (isAmbientPatrol ? 4.5f : 7.5f);
                 bool redOn = Mathf.Sin(car.SirenPhase) >= 0f;
-                if (car.RedLight != null) car.RedLight.intensity = redOn ? 14f : 0.5f;
-                if (car.BlueLight != null) car.BlueLight.intensity = redOn ? 0.5f : 14f;
+                if (car.RedLight != null) car.RedLight.intensity = redOn ? (isAmbientPatrol ? 8f : 14f) : 0.5f;
+                if (car.BlueLight != null) car.BlueLight.intensity = redOn ? 0.5f : (isAmbientPatrol ? 8f : 14f);
 
-                Vector3 surroundOffset = Quaternion.Euler(0f, car.SurroundAngleDeg, 0f) * Vector3.forward * 11f;
-                Vector3 target = ClampToWorld(playerPos + surroundOffset);
+                Vector3 target;
+                if (isAmbientPatrol)
+                {
+                    car.SurroundAngleDeg = (car.SurroundAngleDeg + dt * 14f) % 360f;
+                    float patrolRadius = 32f + (i % 2) * 14f;
+                    target = ClampToWorld(Quaternion.Euler(0f, car.SurroundAngleDeg, 0f) * Vector3.forward * patrolRadius);
+                }
+                else
+                {
+                    Vector3 surroundOffset = Quaternion.Euler(0f, car.SurroundAngleDeg, 0f) * Vector3.forward * 11f;
+                    target = ClampToWorld(playerPos + surroundOffset);
+                }
                 Vector3 pos = car.RootObject.transform.position;
                 Vector3 toTarget = target - pos;
                 toTarget.y = 0f;
@@ -556,11 +654,13 @@ namespace NeonDistrict.Gameplay.Wanted
                 {
                     Vector3 desiredDir = toTarget / dist;
                     float desiredStep = Mathf.Min(dist, car.MoveSpeed * dt);
+                    float probeRadius = Mathf.Max(0.95f, car.HalfExtents.x);
+                    float probeHeight = probeRadius + 0.25f;
                     Vector3 moveDir = ResolveObstacleSteerDirection(
                         car.RootObject.transform,
-                        pos + Vector3.up * 0.95f,
+                        pos + Vector3.up * probeHeight,
                         desiredDir,
-                        probeRadius: Mathf.Max(0.95f, car.HalfExtents.x),
+                        probeRadius: probeRadius,
                         probeDistance: Mathf.Max(desiredStep + 2.2f, 5.0f),
                         out bool avoided,
                         out float clearDistance);
@@ -777,6 +877,7 @@ namespace NeonDistrict.Gameplay.Wanted
                 if (selfRoot != null && col.transform.IsChildOf(selfRoot)) continue;
                 if (_playerRig != null && col.transform.IsChildOf(_playerRig.transform)) continue;
                 if (hits[i].normal.y > 0.72f) continue; // Ignore road/sidewalk ground surface
+                if (selfRoot != null && col.bounds.max.y <= selfRoot.position.y + 0.2f) continue; // Ignore ground/sidewalk colliders on overlap
                 if (hits[i].distance < nearest)
                 {
                     nearest = hits[i].distance;
