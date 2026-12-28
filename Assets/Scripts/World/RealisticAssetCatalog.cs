@@ -79,10 +79,10 @@ namespace NeonDistrict.World
         public const string HdriDusk = "Assets/ExternalAssets/Realistic/HDRI/venice_sunset_2k.exr";
         public const string HdriNight = "Assets/ExternalAssets/Realistic/HDRI/shanghai_bund_2k.exr";
 
-        public const string AsphaltDiff = "Assets/ExternalAssets/Realistic/Environment/PBR_Textures/asphalt_01/asphalt_01_Diffuse_2k.jpg";
-        public const string AsphaltNor = "Assets/ExternalAssets/Realistic/Environment/PBR_Textures/asphalt_01/asphalt_01_nor_gl_2k.jpg";
-        public const string AsphaltRough = "Assets/ExternalAssets/Realistic/Environment/PBR_Textures/asphalt_01/asphalt_01_Rough_2k.jpg";
-        public const string AsphaltAo = "Assets/ExternalAssets/Realistic/Environment/PBR_Textures/asphalt_01/asphalt_01_AO_2k.jpg";
+        public const string AsphaltDiff = "Assets/ExternalAssets/Realistic/PBR_Materials/asphalt_05/asphalt_05_diff_2k.png";
+        public const string AsphaltNor = "Assets/ExternalAssets/Realistic/PBR_Materials/asphalt_05/asphalt_05_nor_gl_2k.png";
+        public const string AsphaltRough = "Assets/ExternalAssets/Realistic/PBR_Materials/asphalt_05/asphalt_05_rough_2k.png";
+        public const string AsphaltAo = "Assets/ExternalAssets/Realistic/PBR_Materials/asphalt_05/asphalt_05_ao_2k.png";
 
         public const string SidewalkDiff = "Assets/ExternalAssets/Realistic/PBR_Materials/concrete_pavement_02/concrete_pavement_02_diff_2k.png";
         public const string SidewalkNor = "Assets/ExternalAssets/Realistic/PBR_Materials/concrete_pavement_02/concrete_pavement_02_nor_gl_2k.png";
@@ -207,51 +207,8 @@ namespace NeonDistrict.World
 
         private static RealisticAssetCatalog s_activeCatalog;
 
-        private const string StepPrefix = "ConcreteStep_";
-
-        // Short heel impact followed by a softer sole scuff for packs without concrete steps.
-        private static AudioClip CreateFootstep(int variant)
-        {
-            const int rate = 22050;
-            var samples = new float[rate / 5];
-            var random = new System.Random(135 + variant);
-            float grit = 0f;
-            for (int i = 0; i < samples.Length; i++)
-            {
-                float t = (float)i / rate;
-                grit = 0.72f * grit + 0.28f * (float)(random.NextDouble() * 2 - 1);
-                float thud = Mathf.Sin(2 * Mathf.PI * (108 + 11 * variant) * t);
-                samples[i] = (0.55f * thud + grit) * Mathf.Exp(-36f * t)
-                    + 0.42f * grit * Mathf.Exp(-55f * Mathf.Abs(t - 0.065f));
-            }
-            var clip = AudioClip.Create(StepPrefix + variant, samples.Length, 1, rate, false);
-            clip.SetData(samples, 0);
-            return clip;
-        }
-
-        private void RestoreProceduralSteps()
-        {
-            // Unity persists the generated sub-asset's name but not AudioClip.Create's PCM.
-            // Rebuild only our procedural variants, leaving imported audio untouched.
-            for (int i = 0; footstepClips != null && i < footstepClips.Count; i++)
-            {
-                var step = footstepClips[i];
-                if (step && step.samples == 0 && step.name.StartsWith(StepPrefix, StringComparison.Ordinal) &&
-                    int.TryParse(step.name.Substring(StepPrefix.Length), out int variant))
-                    footstepClips[i] = CreateFootstep(variant);
-            }
-        }
-
-        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
-        private static void RestorePreloadedSteps()
-        {
-            // With scene reload disabled the catalog may already be resident in Edit Mode.
-            if (s_activeCatalog) s_activeCatalog.RestoreProceduralSteps();
-        }
-
         private void OnEnable()
         {
-            if (Application.isPlaying) RestoreProceduralSteps();
             if (IsPopulated || s_activeCatalog == null)
             {
                 s_activeCatalog = this;
@@ -299,7 +256,6 @@ namespace NeonDistrict.World
 
         public bool IsPopulated =>
             playerCharacterPrefab != null &&
-            footstepClips != null && footstepClips.Exists(step => step != null) &&
             HasCoreAnimationClips &&
             modularApartmentPrefab != null &&
             commercialBuildingPrefabs != null && commercialBuildingPrefabs.Count > 0 &&
@@ -335,25 +291,20 @@ namespace NeonDistrict.World
         public static RealisticAssetCatalog LoadOrCreateRuntime()
         {
             var catalog = Resources.Load<RealisticAssetCatalog>(RealisticAssetPaths.CatalogResourceName);
-            if (catalog != null && catalog.IsPopulated)
-            {
-#if UNITY_EDITOR
-                if (!catalog.HasCompleteBakedTemplates)
-                {
-                    catalog.PopulateShaderTemplatesInEditor();
-                }
-#endif
-                s_activeCatalog = catalog;
-                return catalog;
-            }
+            if (catalog != null && catalog.IsPopulated && catalog.HasAllAnimationClips && catalog.HasCompleteBakedTemplates)
+                return s_activeCatalog = catalog;
 
+            Debug.LogWarning($"{RealisticAssetPaths.CatalogAssetPath} 缺少模型、动画或材质模板。仅在内存中加载可用资源，未修复持久化目录。");
+#if UNITY_EDITOR
             var runtimeCatalog = CreateInstance<RealisticAssetCatalog>();
             runtimeCatalog.name = "RealisticAssetCatalog_Runtime";
-#if UNITY_EDITOR
+            runtimeCatalog.hideFlags = HideFlags.DontSave;
             runtimeCatalog.PopulateFromEditorAssets();
+            return s_activeCatalog = runtimeCatalog;
+#else
+            // A partial catalog may still contain the playable model and district.
+            return s_activeCatalog = catalog != null ? catalog : CreateInstance<RealisticAssetCatalog>();
 #endif
-            s_activeCatalog = runtimeCatalog;
-            return runtimeCatalog;
         }
 
         private static RealisticAssetCatalog ResolveActiveCatalog(RealisticAssetCatalog explicitCatalog)
@@ -631,6 +582,8 @@ namespace NeonDistrict.World
 #if UNITY_EDITOR
         public void PopulateFromEditorAssets()
         {
+            if (UnityEditor.EditorUtility.IsPersistent(this))
+                throw new InvalidOperationException($"{UnityEditor.AssetDatabase.GetAssetPath(this)} 未授权写入目录或模板。");
             modularApartmentPrefab = LoadAsset<GameObject>(RealisticAssetPaths.ModularApartment);
 
             commercialBuildingPrefabs = new List<GameObject>();
@@ -681,11 +634,6 @@ namespace NeonDistrict.World
             drivingLoopClip = LoadNamedClip(RealisticAssetPaths.Ual1Library, "Driving_Loop")
                               ?? LoadNamedClip(RealisticAssetPaths.Ual1Library, "Sitting_Idle02_Loop");
 
-            if (!HasAllAnimationClips)
-            {
-                PopulateMissingFallbackClips();
-            }
-
             sedanPrefab = LoadAsset<GameObject>(RealisticAssetPaths.VehicleSedan);
             sportsCoupePrefab = LoadAsset<GameObject>(RealisticAssetPaths.VehicleSportsCoupe);
             policeCarPrefab = LoadAsset<GameObject>(RealisticAssetPaths.VehiclePoliceCar);
@@ -721,37 +669,12 @@ namespace NeonDistrict.World
             cityAmbienceClip = LoadAsset<AudioClip>(RealisticAssetPaths.AudioCityAmbience)
                                ?? LoadAsset<AudioClip>(RealisticAssetPaths.AudioCityAmbienceFallback);
             rainAmbienceClip = LoadAsset<AudioClip>(RealisticAssetPaths.AudioRainAmbience);
-            if (!rainAmbienceClip)
-            {
-                UnityEditor.AssetDatabase.ImportAsset(RealisticAssetPaths.AudioRainAmbience, UnityEditor.ImportAssetOptions.ForceSynchronousImport);
-                rainAmbienceClip = LoadAsset<AudioClip>(RealisticAssetPaths.AudioRainAmbience);
-            }
-            var steps = new List<AudioClip>();
+            footstepClips = new List<AudioClip>();
             foreach (var p in RealisticAssetPaths.AudioFootsteps)
             {
                 var clip = LoadAsset<AudioClip>(p);
-                if (clip != null) steps.Add(clip);
+                if (clip != null) footstepClips.Add(clip);
             }
-            if (steps.Count == 0 && footstepClips != null)
-                steps.AddRange(footstepClips.FindAll(clip => clip && UnityEditor.AssetDatabase.Contains(clip)));
-            if (steps.Count == 0)
-            {
-                bool persistent = UnityEditor.AssetDatabase.Contains(this);
-                var embedded = persistent
-                    ? UnityEditor.AssetDatabase.LoadAllAssetsAtPath(UnityEditor.AssetDatabase.GetAssetPath(this))
-                    : Array.Empty<UnityEngine.Object>();
-                for (int i = 0; i < 2; i++)
-                {
-                    var step = Array.Find(embedded, asset => asset is AudioClip && asset.name == StepPrefix + i) as AudioClip;
-                    if (!step)
-                    {
-                        step = CreateFootstep(i);
-                        if (persistent) UnityEditor.AssetDatabase.AddObjectToAsset(step, this);
-                    }
-                    steps.Add(step);
-                }
-            }
-            footstepClips = steps;
             interactClip = LoadAsset<AudioClip>(RealisticAssetPaths.AudioInteract);
             uiToggleClip = LoadAsset<AudioClip>(RealisticAssetPaths.AudioUiToggle);
             gunshotClip = LoadAsset<AudioClip>(RealisticAssetPaths.AudioGunshot);
@@ -762,6 +685,8 @@ namespace NeonDistrict.World
 
         public void PopulateShaderTemplatesInEditor()
         {
+            if (UnityEditor.EditorUtility.IsPersistent(this))
+                throw new InvalidOperationException($"{UnityEditor.AssetDatabase.GetAssetPath(this)} 未授权写入目录或模板。");
             urpLitShader = Shader.Find("Universal Render Pipeline/Lit")
                 ?? UnityEditor.AssetDatabase.LoadAssetAtPath<Shader>("Packages/com.unity.render-pipelines.universal/Shaders/Lit.shader")
                 ?? Shader.Find("Standard");
@@ -778,13 +703,11 @@ namespace NeonDistrict.World
                 ?? Shader.Find("Particles/Standard Unlit")
                 ?? urpLitShader;
 
-            bool isPersistentAsset = UnityEditor.AssetDatabase.Contains(this);
-            string assetPath = isPersistentAsset ? UnityEditor.AssetDatabase.GetAssetPath(this) : null;
 
             if (urpLitShader != null)
             {
                 urpLitTemplateMaterial = EnsureTemplateMaterial(
-                    urpLitTemplateMaterial, "Template_URP_Lit", urpLitShader, isPersistentAsset, assetPath);
+                    urpLitTemplateMaterial, "Template_URP_Lit", urpLitShader);
                 if (urpLitTemplateMaterial != null)
                 {
                     urpLitTemplateMaterial.SetColor("_BaseColor", Color.white);
@@ -801,11 +724,10 @@ namespace NeonDistrict.World
                         urpLitTemplateMaterial.SetTexture("_OcclusionMap", asphaltPbr.occlusion);
                         urpLitTemplateMaterial.SetFloat("_OcclusionStrength", 0.85f);
                     }
-                    if (isPersistentAsset) UnityEditor.EditorUtility.SetDirty(urpLitTemplateMaterial);
                 }
 
                 urpEmissiveTemplateMaterial = EnsureTemplateMaterial(
-                    urpEmissiveTemplateMaterial, "Template_URP_Emissive", urpLitShader, isPersistentAsset, assetPath);
+                    urpEmissiveTemplateMaterial, "Template_URP_Emissive", urpLitShader);
                 if (urpEmissiveTemplateMaterial != null)
                 {
                     urpEmissiveTemplateMaterial.SetColor("_BaseColor", Color.white);
@@ -813,14 +735,13 @@ namespace NeonDistrict.World
                     urpEmissiveTemplateMaterial.SetFloat("_Smoothness", 0.65f);
                     urpEmissiveTemplateMaterial.EnableKeyword("_EMISSION");
                     urpEmissiveTemplateMaterial.SetColor("_EmissionColor", Color.white * 2.5f);
-                    if (isPersistentAsset) UnityEditor.EditorUtility.SetDirty(urpEmissiveTemplateMaterial);
                 }
             }
 
             if (skyboxPanoramicShader != null)
             {
                 skyboxPanoramicTemplateMaterial = EnsureTemplateMaterial(
-                    skyboxPanoramicTemplateMaterial, "Template_Skybox_Panoramic", skyboxPanoramicShader, isPersistentAsset, assetPath);
+                    skyboxPanoramicTemplateMaterial, "Template_Skybox_Panoramic", skyboxPanoramicShader);
                 if (skyboxPanoramicTemplateMaterial != null)
                 {
                     if (duskHdriTexture != null)
@@ -829,14 +750,13 @@ namespace NeonDistrict.World
                     }
                     skyboxPanoramicTemplateMaterial.SetFloat("_Exposure", 1.05f);
                     skyboxPanoramicTemplateMaterial.SetFloat("_Rotation", 115f);
-                    if (isPersistentAsset) UnityEditor.EditorUtility.SetDirty(skyboxPanoramicTemplateMaterial);
                 }
             }
 
             if (urpParticlesUnlitShader != null)
             {
                 urpParticlesUnlitTemplateMaterial = EnsureTemplateMaterial(
-                    urpParticlesUnlitTemplateMaterial, "Template_URP_Particle", urpParticlesUnlitShader, isPersistentAsset, assetPath);
+                    urpParticlesUnlitTemplateMaterial, "Template_URP_Particle", urpParticlesUnlitShader);
                 if (urpParticlesUnlitTemplateMaterial != null)
                 {
                     Color rainTint = new Color(0.72f, 0.88f, 1.0f, 0.42f);
@@ -856,178 +776,17 @@ namespace NeonDistrict.World
                         urpParticlesUnlitTemplateMaterial.SetFloat("_ZWrite", 0f);
                     urpParticlesUnlitTemplateMaterial.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
                     urpParticlesUnlitTemplateMaterial.renderQueue = (int)UnityEngine.Rendering.RenderQueue.Transparent;
-                    if (isPersistentAsset) UnityEditor.EditorUtility.SetDirty(urpParticlesUnlitTemplateMaterial);
                 }
             }
         }
 
-        private Material EnsureTemplateMaterial(
-            Material current,
-            string templateName,
-            Shader shader,
-            bool isPersistentAsset,
-            string assetPath)
+        private static Material EnsureTemplateMaterial(Material current, string templateName, Shader shader)
         {
-            if (shader == null) return current;
-
-            Material mat = current;
-            if (isPersistentAsset && !string.IsNullOrEmpty(assetPath))
-            {
-                if (mat == null || UnityEditor.AssetDatabase.GetAssetPath(mat) != assetPath)
-                {
-                    mat = null;
-                    var subAssets = UnityEditor.AssetDatabase.LoadAllAssetsAtPath(assetPath);
-                    if (subAssets != null)
-                    {
-                        for (int i = 0; i < subAssets.Length; i++)
-                        {
-                            if (subAssets[i] is Material existingMat &&
-                                string.Equals(existingMat.name, templateName, StringComparison.Ordinal))
-                            {
-                                mat = existingMat;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (mat == null)
-            {
-                mat = new Material(shader) { name = templateName, hideFlags = HideFlags.None };
-                if (isPersistentAsset)
-                {
-                    UnityEditor.AssetDatabase.AddObjectToAsset(mat, this);
-                }
-            }
-            else if (mat.shader != shader)
-            {
-                mat.shader = shader;
-            }
-
-            return mat;
-        }
-
-        // The curated mount omits Starter, Mixamo, Rifle and UAL1. Its Generic
-        // FBXs target other skeletons, so use retargetable muscle curves on SWAT.
-        private void PopulateMissingFallbackClips()
-        {
-            bool persistent = UnityEditor.AssetDatabase.Contains(this);
-            var embedded = persistent
-                ? UnityEditor.AssetDatabase.LoadAllAssetsAtPath(UnityEditor.AssetDatabase.GetAssetPath(this))
-                : Array.Empty<UnityEngine.Object>();
-            bool addedAny = false;
-
-            void Motion(
-                ref AnimationClip slot,
-                string action,
-                float duration,
-                float stride = 0f,
-                float bend = 0f,
-                float lift = 0f,
-                float leftArmDown = -1.06f,
-                float rightArmDown = -0.96f,
-                float leftArmFwd = 0.22f,
-                float rightArmFwd = 0.42f,
-                float leftElbow = 0.42f,
-                float rightElbow = 0.08f,
-                float leftSwingScale = 0.7f,
-                float rightSwingScale = 0.25f,
-                float recoil = 0f,
-                bool gripRightHand = true)
-            {
-                if (slot) return;
-                string clipName = "DistrictFallback_" + action;
-                var clip = Array.Find(embedded, asset => asset is AnimationClip && asset.name == clipName) as AnimationClip;
-                if (!clip)
-                {
-                    clip = new AnimationClip { name = clipName, frameRate = 60 };
-                    if (persistent)
-                    {
-                        UnityEditor.AssetDatabase.AddObjectToAsset(clip, this);
-                        addedAny = true;
-                    }
-                }
-                clip.ClearCurves();
-                void Muscle(string property, float start, float middle, float end)
-                {
-                    clip.SetCurve("", typeof(Animator), property, new AnimationCurve(
-                        new Keyframe(0, start), new Keyframe(duration * .5f, middle), new Keyframe(duration, end)));
-                }
-
-                Muscle("Spine Front-Back", -bend * .3f, -bend * .3f - .035f + recoil * .35f, -bend * .3f);
-                foreach (bool left in new[] { true, false })
-                {
-                    string side = left ? "Left " : "Right ";
-                    float swing = left ? stride : -stride;
-                    float thigh = bend + lift;
-                    Muscle(side + "Upper Leg Front-Back", thigh + swing, thigh - swing, thigh + swing);
-                    Muscle(side + "Lower Leg Stretch", -thigh - Mathf.Max(0, swing),
-                        -thigh + Mathf.Min(0, swing), -thigh - Mathf.Max(0, swing));
-
-                    float shoulderDown = left ? -0.65f : -0.60f;
-                    float armDown = left ? leftArmDown : rightArmDown;
-                    float armFwd = left ? leftArmFwd : rightArmFwd;
-                    float armSwing = swing * (left ? leftSwingScale : rightSwingScale);
-                    float elbow = left ? leftElbow : rightElbow;
-                    float armRecoil = left ? recoil * 0.22f : recoil * 0.35f;
-                    float breathe = stride == 0f && recoil == 0f ? 0.025f : 0f;
-
-                    Muscle(side + "Shoulder Down-Up", shoulderDown, shoulderDown + breathe, shoulderDown);
-                    Muscle(side + "Shoulder Front-Back", armFwd * 0.32f, armFwd * 0.32f, armFwd * 0.32f);
-                    Muscle(side + "Arm Down-Up", armDown, Mathf.Min(-0.55f, armDown + breathe + armRecoil), armDown);
-                    Muscle(side + "Arm Front-Back", armFwd - armSwing, armFwd + armSwing, armFwd - armSwing);
-                    Muscle(side + "Forearm Stretch", elbow, elbow - Mathf.Abs(recoil) * 0.45f, elbow);
-                }
-
-                if (gripRightHand)
-                {
-                    foreach (string finger in new[] { "Index", "Middle", "Ring", "Little" })
-                    {
-                        Muscle("Right " + finger + " 1 Stretched", -0.65f, -0.65f, -0.65f);
-                        Muscle("Right " + finger + " 2 Stretched", -0.65f, -0.65f, -0.65f);
-                    }
-                    Muscle("Right Thumb 1 Stretched", -0.25f, -0.25f, -0.25f);
-                    Muscle("Right Thumb 2 Stretched", -0.25f, -0.25f, -0.25f);
-                }
-
-                if (persistent) UnityEditor.EditorUtility.SetDirty(clip);
-                slot = clip;
-            }
-
-            Motion(ref idleClip, "Idle", 2f);
-            Motion(ref walkClip, "Walk", 1f, stride: .28f,
-                leftArmDown: -1.04f, rightArmDown: -0.94f, leftArmFwd: 0.24f, rightArmFwd: 0.44f, leftElbow: 0.35f, rightElbow: 0.05f);
-            Motion(ref runClip, "Run", .65f, stride: .48f, bend: .12f,
-                leftArmDown: -0.96f, rightArmDown: -0.90f, leftArmFwd: 0.34f, rightArmFwd: 0.48f, leftElbow: 0.05f, rightElbow: -0.05f);
-            Motion(ref jumpClip, "Jump", .45f, stride: .22f, lift: .32f,
-                leftArmDown: -0.86f, rightArmDown: -0.84f, leftArmFwd: 0.38f, rightArmFwd: 0.48f, leftElbow: 0.18f, rightElbow: 0.06f);
-            Motion(ref inAirClip, "InAir", .4f, lift: .22f,
-                leftArmDown: -0.82f, rightArmDown: -0.82f, leftArmFwd: 0.42f, rightArmFwd: 0.50f, leftElbow: 0.12f, rightElbow: 0.04f);
-            Motion(ref landClip, "Land", .3f, bend: .28f,
-                leftArmDown: -0.92f, rightArmDown: -0.88f, leftArmFwd: 0.36f, rightArmFwd: 0.48f, leftElbow: 0.16f, rightElbow: 0.04f, recoil: -.17f);
-            Motion(ref crouchIdleClip, "CrouchIdle", 1.8f, bend: .55f,
-                leftArmDown: -0.96f, rightArmDown: -0.92f, leftArmFwd: 0.38f, rightArmFwd: 0.52f, leftElbow: 0.15f, rightElbow: -0.02f);
-            Motion(ref crouchWalkClip, "CrouchWalk", 1.2f, stride: .18f, bend: .55f,
-                leftArmDown: -0.96f, rightArmDown: -0.92f, leftArmFwd: 0.38f, rightArmFwd: 0.52f, leftElbow: 0.15f, rightElbow: -0.02f);
-            Motion(ref rifleAimIdleClip, "RifleAimIdle", 1.6f,
-                leftArmDown: -0.78f, rightArmDown: -0.74f, leftArmFwd: 0.68f, rightArmFwd: 0.62f, leftElbow: 0.05f, rightElbow: -0.18f);
-            Motion(ref rifleFireClip, "RifleFire", .15f,
-                leftArmDown: -0.78f, rightArmDown: -0.74f, leftArmFwd: 0.68f, rightArmFwd: 0.62f, leftElbow: 0.05f, rightElbow: -0.18f, recoil: .14f);
-            Motion(ref pistolIdleClip, "PistolIdle", 1.5f,
-                leftArmDown: -0.82f, rightArmDown: -0.72f, leftArmFwd: 0.62f, rightArmFwd: 0.78f, leftElbow: 0.12f, rightElbow: 0.38f);
-            Motion(ref pistolShootClip, "PistolShoot", .22f,
-                leftArmDown: -0.82f, rightArmDown: -0.72f, leftArmFwd: 0.62f, rightArmFwd: 0.78f, leftElbow: 0.12f, rightElbow: 0.38f, recoil: .2f);
-            Motion(ref pistolReloadClip, "PistolReload", 1.3f,
-                leftArmDown: -0.88f, rightArmDown: -0.84f, leftArmFwd: 0.52f, rightArmFwd: 0.55f, leftElbow: 0.10f, rightElbow: -0.05f, recoil: -.4f);
-            Motion(ref drivingLoopClip, "DrivingLoop", 2f, lift: .72f,
-                leftArmDown: -0.82f, rightArmDown: -0.82f, leftArmFwd: 0.66f, rightArmFwd: 0.66f, leftElbow: 0.22f, rightElbow: 0.22f);
-
-            if (persistent && addedAny)
-            {
-                UnityEditor.EditorUtility.SetDirty(this);
-                UnityEditor.AssetDatabase.SaveAssets();
-            }
+            // A transient catalog may itself be a clone with persistent material references.
+            if (current == null || UnityEditor.EditorUtility.IsPersistent(current))
+                return new Material(shader) { name = templateName, hideFlags = HideFlags.DontSave };
+            if (current.shader != shader) current.shader = shader;
+            return current;
         }
 
         private static T LoadAsset<T>(string path) where T : UnityEngine.Object

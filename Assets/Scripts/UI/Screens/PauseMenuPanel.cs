@@ -67,10 +67,10 @@ namespace NeonDistrict.UI.Screens
             modal.anchorMax = new Vector2(0.86f, 0.88f);
             modal.offsetMin = Vector2.zero;
             modal.offsetMax = Vector2.zero;
-            ChineseUiStyleFactory.AddVerticalLayout(modal.gameObject, 24, 14f).childControlHeight = true;
+            ChineseUiStyleFactory.AddPanelLayout(modal.gameObject, 24, 14f);
 
-            var header = ChineseUiStyleFactory.CreateText("PauseTitle", modal, "游戏已暂停  //  系统设置与多槽位存读档", 24, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft, FontStyle.Bold);
-            header.GetComponent<LayoutElement>().minHeight = 34f;
+            var header = ChineseUiStyleFactory.CreateText("PauseTitle", modal, "游戏已暂停", 28, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft, FontStyle.Bold);
+            header.gameObject.AddComponent<LayoutElement>().minHeight = 34f;
 
             // Body two columns
             var body = new GameObject("BodyColumns", typeof(RectTransform), typeof(HorizontalLayoutGroup));
@@ -87,10 +87,10 @@ namespace NeonDistrict.UI.Screens
 
             // Left column: Settings
             var settingsCol = ChineseUiStyleFactory.CreatePanel("SettingsColumn", body.transform, ChineseUiStyleFactory.PanelCardBg, ChineseUiStyleFactory.BorderSubtle);
-            ChineseUiStyleFactory.AddVerticalLayout(settingsCol.gameObject, 16, 12f).childControlHeight = true;
+            ChineseUiStyleFactory.AddPanelColumn(settingsCol, 1f);
 
             var setTitle = ChineseUiStyleFactory.CreateText("SettingsHeader", settingsCol, "操控与音画设置", 18, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft, FontStyle.Bold);
-            setTitle.GetComponent<LayoutElement>().minHeight = 26f;
+            setTitle.gameObject.AddComponent<LayoutElement>().minHeight = 26f;
 
             _sensitivitySlider = ChineseUiStyleFactory.CreateSliderRow(
                 "PauseSensitivity", settingsCol, "镜头灵敏度", 0.2f, 3.0f, _settings.MouseSensitivity,
@@ -114,7 +114,7 @@ namespace NeonDistrict.UI.Screens
                 out _volumeValueText);
 
             var qualTitle = ChineseUiStyleFactory.CreateText("QualityTitle", settingsCol, "画质预设", 15, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft);
-            qualTitle.GetComponent<LayoutElement>().minHeight = 22f;
+            qualTitle.gameObject.AddComponent<LayoutElement>().minHeight = 22f;
 
             var qualBar = new GameObject("QualityButtons", typeof(RectTransform), typeof(HorizontalLayoutGroup));
             qualBar.transform.SetParent(settingsCol, false);
@@ -137,7 +137,7 @@ namespace NeonDistrict.UI.Screens
 
             _weatherStatusText = ChineseUiStyleFactory.CreateText(
                 "WeatherModeStatus", settingsCol, "大气天气模式：当前【晴朗黄昏】  (实机按 F6 切换)", 14, ChineseUiStyleFactory.AccentAmber, TextAnchor.MiddleLeft, FontStyle.Bold);
-            _weatherStatusText.GetComponent<LayoutElement>().minHeight = 22f;
+            _weatherStatusText.gameObject.AddComponent<LayoutElement>().minHeight = 22f;
 
             var weatherBar = new GameObject("WeatherButtons", typeof(RectTransform), typeof(HorizontalLayoutGroup));
             weatherBar.transform.SetParent(settingsCol, false);
@@ -155,10 +155,10 @@ namespace NeonDistrict.UI.Screens
 
             // Right column: Manual Multi-slot Save / Load
             var saveCol = ChineseUiStyleFactory.CreatePanel("SaveLoadColumn", body.transform, ChineseUiStyleFactory.PanelCardBg, ChineseUiStyleFactory.BorderSubtle);
-            ChineseUiStyleFactory.AddVerticalLayout(saveCol.gameObject, 16, 10f).childControlHeight = true;
+            ChineseUiStyleFactory.AddPanelColumn(saveCol, 1f);
 
             var saveTitle = ChineseUiStyleFactory.CreateText("SaveHeader", saveCol, "手动多槽位存读档", 18, ChineseUiStyleFactory.AccentAmber, TextAnchor.MiddleLeft, FontStyle.Bold);
-            saveTitle.GetComponent<LayoutElement>().minHeight = 26f;
+            saveTitle.gameObject.AddComponent<LayoutElement>().minHeight = 26f;
 
             for (int i = 0; i < 3; i++)
             {
@@ -166,8 +166,8 @@ namespace NeonDistrict.UI.Screens
                 _slotRows.Add(BuildSaveSlotRow(saveCol, slotIndex));
             }
 
-            _statusText = ChineseUiStyleFactory.CreateText("PauseStatus", modal, "按 ESC 可随时恢复游玩", 14, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft);
-            _statusText.GetComponent<LayoutElement>().minHeight = 24f;
+            _statusText = ChineseUiStyleFactory.CreateText("PauseStatus", modal, "按 ESC 可随时恢复游玩", 16, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft);
+            _statusText.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
 
             // Footer buttons
             var footer = new GameObject("FooterActions", typeof(RectTransform), typeof(HorizontalLayoutGroup));
@@ -192,15 +192,15 @@ namespace NeonDistrict.UI.Screens
         private PauseSlotRow BuildSaveSlotRow(Transform parent, int slotIndex)
         {
             var row = ChineseUiStyleFactory.CreatePanel($"PauseSlot_{slotIndex}", parent, new Color(0.07f, 0.11f, 0.18f, 0.92f), ChineseUiStyleFactory.BorderSubtle);
-            row.gameObject.AddComponent<LayoutElement>().minHeight = 88f;
-            ChineseUiStyleFactory.AddVerticalLayout(row.gameObject, 10, 6f);
+            row.gameObject.AddComponent<LayoutElement>().minHeight = 112f;
+            ChineseUiStyleFactory.AddPanelLayout(row.gameObject, 12, 8f);
 
-            var info = ChineseUiStyleFactory.CreateText("SlotInfo", row, $"存档槽位 {slotIndex} · 空槽位", 14, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft);
-            info.GetComponent<LayoutElement>().minHeight = 22f;
+            var info = ChineseUiStyleFactory.CreateText("SlotInfo", row, $"存档槽位 {slotIndex} · 空槽位", 16, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft);
+            info.rectTransform.sizeDelta = new Vector2(0f, 22f);
 
             var btns = new GameObject("SlotBtns", typeof(RectTransform), typeof(HorizontalLayoutGroup));
             btns.transform.SetParent(row, false);
-            btns.AddComponent<LayoutElement>().minHeight = 34f;
+            btns.GetComponent<RectTransform>().sizeDelta = new Vector2(0f, 34f);
             var h = btns.GetComponent<HorizontalLayoutGroup>();
             h.spacing = 10f;
             h.childControlWidth = true;
@@ -249,27 +249,8 @@ namespace NeonDistrict.UI.Screens
                 _weatherStatusText.text = $"大气天气模式：当前【{FormatWeatherMode(CurrentWeatherMode)}】  (实机按 F6 切换)";
             }
 
-            if (ClearDuskButton != null)
-            {
-                var img = ClearDuskButton.GetComponent<Image>();
-                if (img != null)
-                {
-                    img.color = CurrentWeatherMode == WeatherMode.ClearDusk
-                        ? ChineseUiStyleFactory.ButtonAccent
-                        : ChineseUiStyleFactory.ButtonNormal;
-                }
-            }
-
-            if (NeonRainyNightButton != null)
-            {
-                var img = NeonRainyNightButton.GetComponent<Image>();
-                if (img != null)
-                {
-                    img.color = CurrentWeatherMode == WeatherMode.NeonRainyNight
-                        ? ChineseUiStyleFactory.ButtonAccent
-                        : ChineseUiStyleFactory.ButtonNormal;
-                }
-            }
+            ChineseUiStyleFactory.UpdateToggleVisual(ClearDuskButton, CurrentWeatherMode == WeatherMode.ClearDusk);
+            ChineseUiStyleFactory.UpdateToggleVisual(NeonRainyNightButton, CurrentWeatherMode == WeatherMode.NeonRainyNight);
         }
 
         private static string FormatWeatherMode(WeatherMode mode)
@@ -352,13 +333,7 @@ namespace NeonDistrict.UI.Screens
         {
             for (int i = 0; i < _qualityButtons.Count; i++)
             {
-                var img = _qualityButtons[i].GetComponent<Image>();
-                if (img != null)
-                {
-                    img.color = i == _settings.QualityLevelIndex
-                        ? ChineseUiStyleFactory.ButtonAccent
-                        : ChineseUiStyleFactory.ButtonNormal;
-                }
+                ChineseUiStyleFactory.UpdateToggleVisual(_qualityButtons[i], i == _settings.QualityLevelIndex);
             }
         }
 

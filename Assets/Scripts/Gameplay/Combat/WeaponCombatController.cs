@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using NeonDistrict.Core.Combat;
 using NeonDistrict.Core.Models;
 using NeonDistrict.Gameplay.Contracts;
@@ -93,6 +92,9 @@ namespace NeonDistrict.Gameplay.Combat
         public readonly ICombatTarget Target;
         public readonly Collider HitCollider;
 
+        // DidHit also covers physical obstructions. A lethal hit still dealt damage.
+        public bool DidDamageTarget => DidHit && Target != null && DamageDealt > 0;
+
         public WeaponHitInfo(
             bool didHit,
             Vector3 hitPoint,
@@ -112,8 +114,6 @@ namespace NeonDistrict.Gameplay.Combat
         }
     }
 
-    // Sample after mount ownership and pose updates, align after the follow camera.
-    [DefaultExecutionOrder(100)]
     public sealed class WeaponCombatController : MonoBehaviour
     {
         [Header("Combat Feel")]
@@ -131,18 +131,7 @@ namespace NeonDistrict.Gameplay.Combat
         private Camera _aimCamera;
         private AudioSource _weaponAudioSource;
 
-        private Transform _weaponMountRoot;
-        private Transform _rightHand;
-        private WeaponFeedbackPresenter _presenter;
-        private bool _aimLoopActive;
-        private bool IsDriving => _playerRig && _playerRig.AnimationDriver && _playerRig.AnimationDriver.IsDriving;
-        internal bool OnFoot => !_playerRig || (_playerRig.isActiveAndEnabled && !IsDriving);
-        private bool CanUseWeapon => isActiveAndEnabled && OnFoot && (_focusState == null || _focusState.IsGameplayInputEnabled);
-        public Transform Muzzle { get; private set; }
-        public Vector3 MuzzlePosition => Muzzle ? Muzzle.position : GetPlayerChestPosition();
-        public float CurrentRecoil => CurrentRecoilPitch;
-        public event Action<CombatFeedback> FeedbackPublished;
-        private readonly Dictionary<int, GameObject> _slotVisuals = new Dictionary<int, GameObject>();
+        private WeaponPresentation _presentation;
 
         private float _fireCooldown;
         private float _reloadTimer;
@@ -175,14 +164,21 @@ namespace NeonDistrict.Gameplay.Combat
         public int PlayerDefeatCount { get; private set; }
         public int PlayerRespawnCount { get; private set; }
 
-        public GameObject ActiveWeaponVisual
+        public GameObject ActiveWeaponVisual => _presentation ? _presentation.ActiveVisual : null;
+
+        public bool TryGetWeaponPose(out Transform grip, out Transform support, out bool aiming)
         {
-            get
-            {
-                return _slotVisuals.TryGetValue(ActiveWeaponSlot, out var go) ? go : null;
-            }
+            grip = support = null;
+            aiming = false;
+            if (!isActiveAndEnabled || !_presentation || !_presentation.TryGetGrips(out grip, out support))
+                return false;
+
+            aiming = IsAiming;
+            return true;
         }
 
+        public event Action ShotAccepted;
+        public event Action HitConfirmed;
         public event Action<FireWeaponResult, WeaponHitInfo> OnWeaponFired;
         public event Action<ReloadWeaponResult> OnWeaponReloaded;
         public event Action<int, WeaponSlotState> OnWeaponSwitched;
@@ -199,10 +195,7 @@ namespace NeonDistrict.Gameplay.Combat
             UrbanAudioController audioController = null,
             Camera aimCamera = null)
         {
-            if (combatModel == null) throw new ArgumentNullException(nameof(combatModel));
-            SuspendWeapon();
-            _aimLoopActive = false;
-            _combatModel = combatModel;
+            _combatModel = combatModel ?? throw new ArgumentNullException(nameof(combatModel));
             _playerRig = playerRig;
             _assetCatalog = assetCatalog;
             _focusState = focusState;
@@ -229,10 +222,8 @@ namespace NeonDistrict.Gameplay.Combat
             CurrentRecoilYaw = 0f;
             CameraShakeRemaining = 0f;
 
-            BuildWeaponVisuals();
-            RefreshActiveWeaponVisual();
-            _presenter = GetComponent<WeaponFeedbackPresenter>() ?? gameObject.AddComponent<WeaponFeedbackPresenter>();
-            _presenter.Bind(this);
+            if (!_presentation) _presentation = gameObject.AddComponent<WeaponPresentation>();
+            _presentation.Initialize(this, playerRig, assetCatalog, _aimCamera);
         }
 
         public void SetReloadDuration(float seconds)
@@ -247,9 +238,6 @@ namespace NeonDistrict.Gameplay.Combat
 
         private void Update()
         {
-            // Mount ownership changes in Update, before the seated model follows the car.
-            if (OnFoot) SetWeaponVisible(true);
-            else SuspendWeapon();
             float dt = Time.deltaTime;
             if (dt > 0f)
             {
@@ -294,10 +282,15 @@ namespace NeonDistrict.Gameplay.Combat
                 return;
             }
 
-            if (!CanUseWeapon)
+            if (_focusState != null && !_focusState.IsGameplayInputEnabled)
             {
                 _isAiming = false;
-                if (OnFoot) UpdateAimPose();
+                return;
+            }
+
+            if (_playerRig != null && !_playerRig.enabled)
+            {
+                _isAiming = false;
                 return;
             }
 
@@ -317,7 +310,7 @@ namespace NeonDistrict.Gameplay.Combat
             var mouse = Mouse.current;
             if (mouse != null)
             {
-                _isAiming = mouse.rightButton.isPressed;
+                _isAiming = mouse.rightButton.isPressed || (_playerRig != null && _playerRig.IsAiming);
                 bool wantsFire = mouse.leftButton.wasPressedThisFrame || mouse.leftButton.isPressed;
                 if (wantsFire && _fireCooldown <= 0f && !IsReloading)
                 {
@@ -328,7 +321,6 @@ namespace NeonDistrict.Gameplay.Combat
             {
                 _isAiming = _playerRig != null && _playerRig.IsAiming;
             }
-            UpdateAimPose();
         }
 
         public bool SwitchWeaponSlot(int slotIndex)
@@ -340,7 +332,7 @@ namespace NeonDistrict.Gameplay.Combat
             _fireCooldown = 0.08f;
             CurrentSpread = 0f;
             WeaponSwitchCount++;
-            RefreshActiveWeaponVisual();
+            _presentation.Refresh();
             _audioController?.PlayInteract();
             OnWeaponSwitched?.Invoke(slotIndex, _combatModel.ActiveWeapon);
             return true;
@@ -354,7 +346,7 @@ namespace NeonDistrict.Gameplay.Combat
             _fireCooldown = 0.08f;
             CurrentSpread = 0f;
             WeaponSwitchCount++;
-            RefreshActiveWeaponVisual();
+            _presentation.Refresh();
             _audioController?.PlayInteract();
             OnWeaponSwitched?.Invoke(_combatModel.ActiveSlot, _combatModel.ActiveWeapon);
             return true;
@@ -362,7 +354,7 @@ namespace NeonDistrict.Gameplay.Combat
 
         public FireWeaponResult TryFire(Vector3? explicitDirection = null)
         {
-            if (_combatModel == null || !_combatModel.IsAlive || !CanUseWeapon || IsReloading || _fireCooldown > 0f)
+            if (_combatModel == null || !_combatModel.IsAlive || IsReloading || _fireCooldown > 0f)
             {
                 return new FireWeaponResult { Fired = false, ErrorCode = "WEAPON_BUSY" };
             }
@@ -394,31 +386,27 @@ namespace NeonDistrict.Gameplay.Combat
             CameraShakeRemaining = fireResult.IsMeleeAttack ? 0.07f : 0.09f;
 
             PlayWeaponFireFeedback(fireResult.IsMeleeAttack);
-            if (!fireResult.IsMeleeAttack)
-                _playerRig?.AnimationDriver?.TryPlayOneShot(IsPistol(active) ? "PistolShoot" : "RifleFire");
-            AlignWeapon();
-            Vector3 muzzle = MuzzlePosition;
 
             WeaponHitInfo hitInfo = fireResult.IsMeleeAttack
                 ? PerformMeleeAttack(active, fireResult.Damage, explicitDirection)
                 : PerformBallisticHitscan(active, fireResult.Damage, explicitDirection);
 
             LastHitInfo = hitInfo;
-            var feedback = new CombatFeedback(active.WeaponId, muzzle, hitInfo, isMelee: fireResult.IsMeleeAttack);
-            if (hitInfo.DidHit && hitInfo.Target != null && hitInfo.DamageDealt > 0)
+            ShotAccepted?.Invoke();
+            if (hitInfo.DidDamageTarget)
             {
                 HitsLandedCount++;
+                HitConfirmed?.Invoke();
                 OnTargetHit?.Invoke(hitInfo);
             }
 
-            FeedbackPublished?.Invoke(feedback);
             OnWeaponFired?.Invoke(fireResult, hitInfo);
             return fireResult;
         }
 
         public ReloadWeaponResult TryReload()
         {
-            if (_combatModel == null || !_combatModel.IsAlive || !CanUseWeapon)
+            if (_combatModel == null || !_combatModel.IsAlive)
             {
                 return new ReloadWeaponResult { Reloaded = false, Reason = "PLAYER_UNAVAILABLE" };
             }
@@ -430,8 +418,6 @@ namespace NeonDistrict.Gameplay.Combat
             {
                 _reloadTimer = reloadDuration;
                 ReloadCount++;
-                _playerRig?.AnimationDriver?.TryPlayOneShot("PistolReload");
-                FeedbackPublished?.Invoke(new CombatFeedback(result.WeaponId, MuzzlePosition, isReload: true));
                 _audioController?.PlayInteract();
                 OnWeaponReloaded?.Invoke(result);
             }
@@ -678,168 +664,6 @@ namespace NeonDistrict.Gameplay.Combat
             }
         }
 
-        private static bool IsPistol(WeaponSlotState weapon) =>
-            string.Equals(weapon.WeaponType, "Pistol", StringComparison.OrdinalIgnoreCase);
-
-        private void OnDisable() => SuspendWeapon();
-
-        private void SuspendWeapon()
-        {
-            _isAiming = false;
-            if (_aimLoopActive && OnFoot) UpdateAimPose();
-            SetWeaponVisible(false);
-            if (_presenter) _presenter.ClearEffects(this);
-        }
-
-        private void SetWeaponVisible(bool visible)
-        {
-            if (_weaponMountRoot && _weaponMountRoot.gameObject.activeSelf != visible)
-                _weaponMountRoot.gameObject.SetActive(visible);
-        }
-
-        private void LateUpdate()
-        {
-            if (!OnFoot)
-            {
-                SetWeaponVisible(false);
-                return;
-            }
-            AlignWeapon();
-        }
-
-        private void UpdateAimPose()
-        {
-            var driver = _playerRig ? _playerRig.AnimationDriver : null;
-            if (!driver) return;
-            if (_isAiming && ActiveWeapon != null && !ActiveWeapon.IsMelee)
-                _aimLoopActive = driver.TrySetLoop(IsPistol(ActiveWeapon) ? "PistolIdle" : "RifleAimIdle");
-            else if (_aimLoopActive || (_isAiming && driver.CurrentAction == "RifleAimIdle"))
-            {
-                _aimLoopActive = false;
-                driver.TrySetLoop(!_playerRig.IsGrounded ? "Jump" :
-                    _playerRig.IsCrouching ? (_playerRig.CurrentSpeed > .2f ? "CrouchWalk" : "CrouchIdle") :
-                    _playerRig.CurrentSpeed > 5.5f ? "Run" : _playerRig.CurrentSpeed > .25f ? "Walk" : "Idle");
-            }
-        }
-
-        private void AlignWeapon()
-        {
-            if (!_weaponMountRoot || ActiveWeapon == null) return;
-            var root = _playerRig && _playerRig.CharacterVisualRoot ? _playerRig.CharacterVisualRoot : transform;
-            Vector3 forward = _isAiming ? GetAimForward() : root.forward;
-            var rotation = Quaternion.LookRotation(forward, Vector3.up);
-            if (_rightHand)
-            {
-                var grip = ActiveWeapon.IsMelee ? new Vector3(.01f, -.025f, .045f) :
-                    IsPistol(ActiveWeapon) ? new Vector3(.005f, -.012f, .055f) : new Vector3(.015f, -.018f, .07f);
-                _weaponMountRoot.position = _rightHand.position + rotation * grip;
-            }
-            _weaponMountRoot.rotation = rotation * (ActiveWeapon.IsMelee ? Quaternion.Euler(-55, 0, 8) :
-                IsPistol(ActiveWeapon) ? Quaternion.Euler(-2, 0, -3) : Quaternion.identity);
-        }
-
-        private void BuildWeaponVisuals()
-        {
-            foreach (var kv in _slotVisuals)
-            {
-                if (!kv.Value) continue;
-                kv.Value.SetActive(false);
-                Destroy(kv.Value);
-            }
-            _slotVisuals.Clear();
-
-            Transform parent = _playerRig != null && _playerRig.CharacterVisualRoot != null
-                ? _playerRig.CharacterVisualRoot
-                : (_playerRig != null ? _playerRig.transform : transform);
-
-            // The driver resolves the humanoid RightHand and swat:RightHand fallback.
-            _rightHand = _playerRig ? _playerRig.AnimationDriver?.RightHand : null;
-            if (!_weaponMountRoot) _weaponMountRoot = new GameObject("WeaponMountSocket").transform;
-            _weaponMountRoot.SetParent(_rightHand ? _rightHand : parent, false);
-            _weaponMountRoot.localPosition = _rightHand ? Vector3.zero : new Vector3(.28f, 1.28f, .36f);
-            _weaponMountRoot.rotation = Quaternion.identity;
-            _weaponMountRoot.localScale = Vector3.one;
-            float scale = Mathf.Abs(_weaponMountRoot.lossyScale.x);
-            if (scale > .00001f) _weaponMountRoot.localScale = Vector3.one / scale;
-
-            if (_combatModel == null || _assetCatalog == null) return;
-
-            var weapons = _combatModel.Weapons;
-            for (int i = 0; i < weapons.Count; i++)
-            {
-                var wpn = weapons[i];
-                GameObject prefab = ResolveWeaponPrefab(wpn);
-                if (prefab == null) continue;
-
-                // Measure in world units before parenting, even when the seated rig is hidden.
-                var grip = new GameObject("WeaponVisual_" + wpn.WeaponId);
-                var inst = Instantiate(prefab, grip.transform);
-                inst.transform.localPosition = Vector3.zero;
-                inst.transform.localRotation = Quaternion.identity;
-
-                foreach (var col in inst.GetComponentsInChildren<Collider>(true))
-                {
-                    col.enabled = false;
-                }
-                foreach (var body in inst.GetComponentsInChildren<Rigidbody>(true))
-                {
-                    body.isKinematic = true;
-                    body.detectCollisions = false;
-                }
-
-                var bounds = NeonDistrictWorldBuilder.ComputeCombinedBounds(inst);
-                float maxDim = Mathf.Max(bounds.size.x, Mathf.Max(bounds.size.y, bounds.size.z));
-                float targetLen = wpn.IsMelee ? .82f : IsPistol(wpn) ? .32f : .86f;
-                if (maxDim > 0.001f)
-                {
-                    inst.transform.localScale *= targetLen / maxDim;
-                    if (bounds.size.x == maxDim) inst.transform.localRotation = Quaternion.Euler(0, -90, 0);
-                    else if (bounds.size.y == maxDim) inst.transform.localRotation = Quaternion.Euler(90, 0, 0);
-                    bounds = NeonDistrictWorldBuilder.ComputeCombinedBounds(inst);
-                    var center = wpn.IsMelee ? new Vector3(0, 0, .31f) :
-                        IsPistol(wpn) ? new Vector3(0, .035f, .085f) : new Vector3(0, .04f, .14f);
-                    inst.transform.position += grip.transform.TransformPoint(center) - bounds.center;
-                    var muzzle = new GameObject("Muzzle").transform;
-                    muzzle.SetParent(grip.transform, false);
-                    muzzle.localPosition = center + Vector3.forward * (targetLen * .5f)
-                        + Vector3.up * (wpn.IsMelee ? 0 : bounds.size.y * .25f);
-                }
-
-                grip.SetActive(false);
-                grip.transform.SetParent(_weaponMountRoot, false);
-                _slotVisuals[wpn.SlotIndex] = grip;
-            }
-        }
-
-        private GameObject ResolveWeaponPrefab(WeaponSlotState wpn)
-        {
-            if (_assetCatalog == null || wpn == null) return null;
-            if (wpn.IsMelee || string.Equals(wpn.WeaponType, "Melee", StringComparison.OrdinalIgnoreCase))
-            {
-                return _assetCatalog.meleeBatPrefab;
-            }
-            if (string.Equals(wpn.WeaponType, "Pistol", StringComparison.OrdinalIgnoreCase))
-            {
-                return _assetCatalog.pistolPrefab;
-            }
-            return _assetCatalog.riflePrefab;
-        }
-
-        private void RefreshActiveWeaponVisual()
-        {
-            SetWeaponVisible(isActiveAndEnabled && OnFoot);
-            int activeSlot = ActiveWeaponSlot;
-            Muzzle = ActiveWeaponVisual ? ActiveWeaponVisual.transform.Find("Muzzle") : null;
-            AlignWeapon();
-            foreach (var kv in _slotVisuals)
-            {
-                if (kv.Value != null)
-                {
-                    kv.Value.SetActive(kv.Key == activeSlot);
-                }
-            }
-        }
-
         private Vector3 GetPlayerChestPosition()
         {
             Transform t = _playerRig != null ? _playerRig.transform : transform;
@@ -860,17 +684,20 @@ namespace NeonDistrict.Gameplay.Combat
 
         private bool IsSelfCollider(Collider col)
         {
-            if (col == null) return true;
-            if (col.transform.IsChildOf(transform)) return true;
-            if (_playerRig != null && col.transform.IsChildOf(_playerRig.transform)) return true;
-            return false;
+            // The controller host also owns independent world objects such as managed vehicles.
+            if (_playerRig && col.transform.IsChildOf(_playerRig.transform)) return true;
+            var weapon = ActiveWeaponVisual;
+            return weapon && col.transform.IsChildOf(weapon.transform);
+        }
+
+        private void OnDisable()
+        {
+            if (_presentation) _presentation.Hide();
         }
 
         private void OnDestroy()
         {
-            if (_presenter) _presenter.Unbind(this);
-            if (_weaponMountRoot) Destroy(_weaponMountRoot.gameObject);
-            _slotVisuals.Clear();
+            if (_presentation) Destroy(_presentation);
         }
     }
 }

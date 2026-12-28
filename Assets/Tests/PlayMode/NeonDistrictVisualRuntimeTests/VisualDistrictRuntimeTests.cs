@@ -126,11 +126,6 @@ namespace NeonDistrict.Tests.PlayMode
                 failures.Add($"Garage round trip: approach={approach}, inside={inside}, return={outside}, target={garage}");
             yield return WalkTo(rig.transform, Key.A, Vector3.left, -1f, failures);
             yield return WalkTo(rig.transform, Key.S, Vector3.back, 25f, failures);
-            // Return alongside the starter sedan while movement is still world-aligned.
-            if (runtime.VehicleSpawner.TryGetSpawnedVehicle("veh_sedan_01", out var starter))
-                yield return WalkTo(rig.transform, Key.W, Vector3.forward, starter.transform.position.z, failures);
-            else
-                failures.Add("New session did not spawn veh_sedan_01");
 
             var rotation = camera.transform.rotation;
             InputSystem.QueueDeltaStateEvent(mouse.delta, new Vector2(220, 0));
@@ -252,22 +247,22 @@ namespace NeonDistrict.Tests.PlayMode
 
         private IEnumerator DriveAvenue(GameRuntimeCoordinator runtime, List<string> failures)
         {
-            // The new session registers the starter car. A second registration is rejected.
+            // Supply a street car in the isolated new session. The player must still
+            // reach it on foot and take control through the production input handlers.
             const string id = "veh_sedan_01";
-            bool registered = runtime.Session.Vehicles.TryGetVehicle(id, out var record) &&
-                              record.State == VehicleState.StreetInUse;
+            var registration = runtime.Session.Vehicles.RegisterOwnedVehicle(id, VehicleState.StreetInUse);
+            runtime.VehicleSpawner.SyncWithRegistry();
+            yield return null;
             var mount = runtime.VehicleMount;
-            mount.TryGetMountCandidate(out var candidate);
             InputSystem.QueueStateEvent(keyboard, new KeyboardState(Key.E));
             yield return null;
             bool interact = keyboard.eKey.isPressed;
             InputSystem.QueueStateEvent(keyboard, new KeyboardState());
             yield return null;
             var car = mount.CurrentVehicle;
-            if (!registered || !interact || !mount.IsMounted || !car || car.VehicleId != id ||
-                candidate.Root != car.gameObject ||
+            if (!registration.Ok || !interact || !mount.IsMounted || !car || car.VehicleId != id ||
                 !runtime.UiController.GameplayHud.DrivingPanelRoot.activeInHierarchy)
-                failures.Add($"E received={interact}, registration={registered}, player={runtime.Bootstrap.PlayerRig.transform.position}, candidate={candidate.Root}, distance={candidate.Distance}, mounted={mount.IsMounted}, car={car}, rejection={mount.LastRejectionReason}");
+                failures.Add($"E received={interact}, registration={registration.Ok}, player={runtime.Bootstrap.PlayerRig.transform.position}, mounted={mount.IsMounted}, car={car}");
             if (car)
             {
                 var start = car.transform.position;

@@ -107,6 +107,8 @@ namespace NeonDistrict.Core.Persistence
     {
         public string RunId { get; set; }
         public string ContractId { get; set; }
+        // Older snapshots omit the timer. Zero is an expired contract.
+        public float? RemainingTimeSeconds { get; set; }
         public ContractStage Stage { get; set; }
         public GarageHeistStage GarageHeistStage { get; set; }
         public ContractApproach Approach { get; set; }
@@ -744,7 +746,7 @@ namespace NeonDistrict.Core.Persistence
 
         private static Dictionary<string, object> ContractToMap(ContractSaveState c)
         {
-            return new Dictionary<string, object>(StringComparer.Ordinal)
+            var map = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 { "runId", c.RunId ?? string.Empty },
                 { "contractId", c.ContractId ?? string.Empty },
@@ -761,6 +763,9 @@ namespace NeonDistrict.Core.Persistence
                 { "depositForfeited", c.DepositForfeited },
                 { "depositRefunded", c.DepositRefunded }
             };
+            if (c.RemainingTimeSeconds.HasValue)
+                map["remainingTimeSeconds"] = c.RemainingTimeSeconds.Value;
+            return map;
         }
 
         private static Dictionary<string, object> EventToMap(DomainEvent e)
@@ -1003,10 +1008,21 @@ namespace NeonDistrict.Core.Persistence
                 depositAccount = AccountType.Cash;
             }
 
+            float? remaining = null;
+            if (cm.TryGetValue("remainingTimeSeconds", out var value) && value != null)
+            {
+                // CanonicalJson parses numbers as long or double. A boolean must not become zero.
+                double seconds = value is long integer ? integer : value is double number ? number : double.NaN;
+                if (!(seconds >= 0 && seconds <= float.MaxValue))
+                    throw new FormatException("Invalid contract remaining time.");
+                remaining = (float)seconds;
+            }
+
             return new ContractSaveState
             {
                 RunId = GetString(cm, "runId", string.Empty),
                 ContractId = GetString(cm, "contractId", string.Empty),
+                RemainingTimeSeconds = remaining,
                 Stage = stage,
                 GarageHeistStage = garageHeistStage,
                 Approach = approach,

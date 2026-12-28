@@ -33,10 +33,9 @@ namespace NeonDistrict.Gameplay.Vehicles
 
         private static readonly float[] ShowroomYaws = { 12f, -12f, 0f, 180f };
 
-        private const string StarterId = "veh_sedan_01";
-        private static readonly Vector3 StarterPoint = new Vector3(4.5f, 0.06f, -10.9f);
         private static readonly Vector3 DefaultStreetDeployPoint = new Vector3(4.0f, 0.06f, -26.0f);
         private static readonly Vector3 ImpoundLotOrigin = new Vector3(-22.0f, NeonDistrictWorldBuilder.SidewalkHeight + 0.06f, -16.0f);
+        private const float ImpoundSpacing = 6f;
 
         public int ActiveVehicleCount => _activeVehicles.Count;
         public VehicleRegistry Registry => _registry;
@@ -48,7 +47,6 @@ namespace NeonDistrict.Gameplay.Vehicles
             UrbanAudioController audioController = null,
             bool hideStaticShowroomPlaceholders = true)
         {
-            bool newRegistry = !ReferenceEquals(_registry, registry);
             _registry = registry ?? throw new ArgumentNullException(nameof(registry));
             _configCatalog = configCatalog ?? throw new ArgumentNullException(nameof(configCatalog));
             _assetCatalog = assetCatalog ?? RealisticAssetCatalog.LoadOrCreateRuntime();
@@ -66,8 +64,6 @@ namespace NeonDistrict.Gameplay.Vehicles
                 HideOverlappingStaticShowroomVehicles();
             }
 
-            if (newRegistry && registry.OwnedCount == 0)
-                registry.RegisterOwnedVehicle(StarterId, VehicleState.StreetInUse);
             SyncWithRegistry();
         }
 
@@ -151,37 +147,75 @@ namespace NeonDistrict.Gameplay.Vehicles
             if (_registry == null || _configCatalog == null) return;
 
             var owned = _registry.GetAllOwnedVehicles();
-            var ownedSet = new HashSet<string>(StringComparer.Ordinal);
-            int showroomIndex = 0;
-            int impoundIndex = 0;
+            var showroom = new HashSet<int>();
+            var impound = new HashSet<int>();
+            var retained = new Dictionary<string, int>(StringComparer.Ordinal);
 
-            for (int i = 0; i < owned.Count; i++)
+            // Reserve actual bays before any arrivals, even if their records come first.
+            foreach (var rec in owned)
             {
-                var rec = owned[i];
-                ownedSet.Add(rec.VehicleId);
-
-                if (!_configCatalog.TryGetVehicle(rec.VehicleId, out var cfg))
+                if (!TryGetSpawnedVehicle(rec.VehicleId, out var vehicle)) continue;
+                var position = vehicle.transform.position;
+                if (rec.State == VehicleState.StreetInUse)
                 {
-                    continue;
-                }
-
-                if (!_activeVehicles.TryGetValue(rec.VehicleId, out var ctrl) || ctrl == null)
-                {
-                    GetSlotForState(rec.State, ref showroomIndex, ref impoundIndex, out Vector3 spawnPos, out float spawnYaw);
-                    if (rec.VehicleId == StarterId && rec.State == VehicleState.StreetInUse)
-                        spawnPos = StarterPoint;
-                    ctrl = CreateVehicleInstance(cfg, rec, spawnPos, spawnYaw);
-                    if (ctrl != null)
+                    // A driver can mount in place before physically leaving the bay.
+                    if (IsBoundToRegistry(rec.VehicleId))
                     {
-                        _activeVehicles[rec.VehicleId] = ctrl;
-                        _boundRegistries[rec.VehicleId] = _registry;
+                        int bay = FindParkingSlot(position, false);
+                        if (bay >= 0) showroom.Add(bay);
+                        int lot = FindParkingSlot(position, true);
+                        if (lot >= 0) impound.Add(lot);
                     }
                     continue;
                 }
 
-                VehicleState prevState = ctrl.CurrentState;
-                bool registryRebound = !_boundRegistries.TryGetValue(rec.VehicleId, out var boundRegistry) ||
-                    !ReferenceEquals(boundRegistry, _registry);
+                bool impounded = rec.State == VehicleState.PoliceImpounded;
+                int slot = FindParkingSlot(position, impounded);
+                if (slot >= 0 && (impounded ? impound : showroom).Add(slot))
+                    retained.Add(rec.VehicleId, slot);
+            }
+
+            foreach (var rec in owned)
+            {
+                if (!_configCatalog.TryGetVehicle(rec.VehicleId, out var cfg)) continue;
+
+                bool exists = TryGetSpawnedVehicle(rec.VehicleId, out var ctrl);
+                bool registryRebound = exists && !IsBoundToRegistry(rec.VehicleId);
+                bool parked = retained.TryGetValue(rec.VehicleId, out int slot);
+                if (exists && !registryRebound && (parked || rec.State == VehicleState.StreetInUse))
+                {
+                    ctrl.SyncFromRegistry();
+                    continue;
+                }
+
+                Vector3 position;
+                float yaw;
+                if (rec.State == VehicleState.StreetInUse)
+                {
+                    position = FindStreetPickup(ctrl);
+                    yaw = 0f;
+                }
+                else
+                {
+                    // GarageParked and DamagedNeedsRepair share the showroom.
+                    bool impounded = rec.State == VehicleState.PoliceImpounded;
+                    if (!parked)
+                    {
+                        var occupied = impounded ? impound : showroom;
+                        slot = 0;
+                        while (occupied.Contains(slot)) slot++;
+                        if (!impounded && slot >= ShowroomSlots.Length) continue;
+                        occupied.Add(slot);
+                    }
+                    position = ParkingPosition(impounded, slot);
+                    yaw = impounded ? 90f : ShowroomYaws[slot];
+                }
+
+                if (!exists)
+                {
+                    TrySpawnOwnedVehicle(rec.VehicleId, position, yaw, out _);
+                    continue;
+                }
 
                 if (registryRebound)
                 {
@@ -193,45 +227,18 @@ namespace NeonDistrict.Gameplay.Vehicles
                 {
                     ctrl.SyncFromRegistry();
                 }
-
-                if (rec.State == VehicleState.GarageParked && (registryRebound || prevState != VehicleState.GarageParked))
-                {
-                    GetSlotForState(VehicleState.GarageParked, ref showroomIndex, ref impoundIndex, out Vector3 slotPos, out float slotYaw);
-                    ctrl.SetPlayerControlled(false);
-                    ctrl.TeleportAndReset(slotPos, slotYaw);
-                }
-                else if (rec.State == VehicleState.PoliceImpounded && (registryRebound || prevState != VehicleState.PoliceImpounded))
-                {
-                    GetSlotForState(VehicleState.PoliceImpounded, ref showroomIndex, ref impoundIndex, out Vector3 impPos, out float impYaw);
-                    ctrl.SetPlayerControlled(false);
-                    ctrl.TeleportAndReset(impPos, impYaw);
-                }
-                else if (registryRebound)
-                {
-                    GetSlotForState(rec.State, ref showroomIndex, ref impoundIndex, out Vector3 reboundPos, out float reboundYaw);
-                    if (rec.VehicleId == StarterId && rec.State == VehicleState.StreetInUse)
-                        reboundPos = StarterPoint;
-                    ctrl.SetPlayerControlled(false);
-                    ctrl.TeleportAndReset(reboundPos, reboundYaw);
-                }
-                else if (rec.State == VehicleState.GarageParked)
-                {
-                    showroomIndex++;
-                }
-                else if (rec.State == VehicleState.PoliceImpounded)
-                {
-                    impoundIndex++;
-                }
+                ctrl.TeleportAndReset(position, yaw);
             }
 
             // Destroy any vehicle no longer owned (e.g. sold)
             var toRemove = new List<string>();
             foreach (var kv in _activeVehicles)
             {
-                if (!ownedSet.Contains(kv.Key))
+                if (!_registry.IsOwned(kv.Key))
                 {
                     if (kv.Value != null)
                     {
+                        kv.Value.SetPlayerControlled(false);
                         Destroy(kv.Value.gameObject);
                     }
                     toRemove.Add(kv.Key);
@@ -260,7 +267,7 @@ namespace NeonDistrict.Gameplay.Vehicles
             SyncWithRegistry();
             if (_activeVehicles.TryGetValue(vehicleId, out var ctrl) && ctrl != null)
             {
-                Vector3 pos = streetPosition ?? DefaultStreetDeployPoint;
+                Vector3 pos = streetPosition ?? FindStreetPickup(ctrl);
                 ctrl.TeleportAndReset(pos, yawDegrees);
                 ctrl.SyncFromRegistry();
             }
@@ -353,6 +360,12 @@ namespace NeonDistrict.Gameplay.Vehicles
                     var bounds = NeonDistrictWorldBuilder.ComputeCombinedBounds(visual);
                     if (bounds.size.sqrMagnitude > 0.01f)
                     {
+                        if (!visual.GetComponentInChildren<LODGroup>(true))
+                        {
+                            var lod = visual.AddComponent<LODGroup>();
+                            lod.SetLODs(new[] { new LOD(0.015f, visual.GetComponentsInChildren<Renderer>()) });
+                            lod.RecalculateBounds();
+                        }
                         var box = root.AddComponent<BoxCollider>();
                         box.center = root.transform.InverseTransformPoint(bounds.center);
                         box.size = new Vector3(
@@ -420,8 +433,11 @@ namespace NeonDistrict.Gameplay.Vehicles
             {
                 var wheel = Instantiate(wheelPrefab, armoredRoot.transform);
                 wheel.name = $"AMR_Wheel_{i + 1}";
-                wheel.transform.position = new Vector3(bounds.center.x + offsets[i].x, offsets[i].y, bounds.center.z + offsets[i].z);
-                wheel.transform.localScale = Vector3.one * 0.9f;
+                var tire = NeonDistrictWorldBuilder.ComputeCombinedBounds(wheel);
+                if (tire.size.y > 0.001f)
+                    wheel.transform.localScale *= 0.9f / tire.size.y;
+                Vector3 center = new Vector3(bounds.center.x + offsets[i].x, offsets[i].y, bounds.center.z + offsets[i].z);
+                wheel.transform.position += center - NeonDistrictWorldBuilder.ComputeCombinedBounds(wheel).center;
                 foreach (var c in wheel.GetComponentsInChildren<Collider>(true))
                 {
                     c.enabled = false;
@@ -429,32 +445,51 @@ namespace NeonDistrict.Gameplay.Vehicles
             }
         }
 
-        private static void GetSlotForState(
-            VehicleState state,
-            ref int showroomIndex,
-            ref int impoundIndex,
-            out Vector3 pos,
-            out float yaw)
+        private static Vector3 FindStreetPickup(RealisticVehicleController vehicle)
         {
-            if (state == VehicleState.StreetInUse)
+            var boot = NeonDistrictBootstrap.Instance;
+            if (!boot || !boot.PlayerRig || boot.WorldResult == null) return DefaultStreetDeployPoint;
+            Vector3 spawn = boot.WorldResult.PlayerSpawnPoint;
+            // Match the garage UI pickup when restoring a street car near the starting avenue.
+            if (Vector3.Distance(boot.PlayerRig.transform.position, spawn) >= 2f) return DefaultStreetDeployPoint;
+            Vector3 pickup = spawn + new Vector3(1.5f, 0.01f, 5f);
+            if (IsClear(pickup)) return pickup;
+            for (int i = 0; i < 4; i++)
             {
-                pos = DefaultStreetDeployPoint;
-                yaw = 0f;
-                return;
+                Vector3 point = new Vector3(1.5f, 0.06f, DefaultStreetDeployPoint.z - i * 7f);
+                if (IsClear(point)) return point;
             }
+            return DefaultStreetDeployPoint;
 
-            if (state == VehicleState.PoliceImpounded)
+            bool IsClear(Vector3 point)
             {
-                int idx = impoundIndex++;
-                pos = ImpoundLotOrigin + new Vector3(0f, 0f, -idx * 6.0f);
-                yaw = 90f;
-                return;
+                foreach (var hit in Physics.OverlapBox(point + Vector3.up, new Vector3(1.3f, 0.9f, 2.5f),
+                    Quaternion.identity, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore))
+                {
+                    if (!vehicle || !hit.transform.IsChildOf(vehicle.transform)) return false;
+                }
+                return true;
             }
+        }
 
-            int slot = showroomIndex % ShowroomSlots.Length;
-            showroomIndex++;
-            pos = ShowroomSlots[slot];
-            yaw = ShowroomYaws[slot];
+        private bool IsBoundToRegistry(string vehicleId) =>
+            _boundRegistries.TryGetValue(vehicleId, out var bound) && ReferenceEquals(bound, _registry);
+
+        private static Vector3 ParkingPosition(bool impounded, int slot) =>
+            impounded ? ImpoundLotOrigin + Vector3.back * (slot * ImpoundSpacing) : ShowroomSlots[slot];
+
+        private static int FindParkingSlot(Vector3 position, bool impounded)
+        {
+            // Ignore suspension height and allow drift within half the minimum bay spacing.
+            int first = impounded ? Mathf.Max(0, Mathf.RoundToInt((ImpoundLotOrigin.z - position.z) / ImpoundSpacing)) : 0;
+            int end = impounded ? first + 1 : ShowroomSlots.Length;
+            for (int i = first; i < end; i++)
+            {
+                Vector3 offset = position - ParkingPosition(impounded, i);
+                offset.y = 0f;
+                if (offset.sqrMagnitude < 4f) return i;
+            }
+            return -1;
         }
 
         private static void HideOverlappingStaticShowroomVehicles()

@@ -12,12 +12,129 @@ namespace NeonDistrict.World
             return material;
         }
 
+        // Use the original where affordable. The high-density scans have no low-poly tier.
+        private static void PrepareStreetPatterns(Transform staging, RealisticAssetCatalog catalog,
+            DistrictVisualRefinement refinement)
+        {
+            var cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            var cylinder = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+            cube.transform.SetParent(staging, false);
+            cylinder.transform.SetParent(staging, false);
+            Material Finish(string name, Color color) =>
+                refinement.Own(StreetMaterial(catalog, name, catalog.curbPbr, color));
+            var stone = Finish("BarrierStone", new Color(.73f, .72f, .68f));
+            var paint = Finish("SafetyPaint", new Color(1, .35f, .08f));
+            var iron = Finish("Iron", new Color(.28f, .32f, .36f));
+            iron.SetFloat("_Metallic", .7f);
+            void Part(Transform root, Vector3 position, Vector3 size, Material mat, bool round = false)
+            {
+                var part = CreateGroup(root, mat.name);
+                part.localPosition = position;
+                part.localScale = size;
+                part.gameObject.AddComponent<MeshFilter>().sharedMesh =
+                    (round ? cylinder : cube).GetComponent<MeshFilter>().sharedMesh;
+                part.gameObject.AddComponent<MeshRenderer>().sharedMaterial = mat;
+            }
+            if (!DistrictVisualRefinement.Repeatable(catalog.concreteBarrierPrefab))
+            {
+                var barrier = CreateGroup(staging, "TrafficDivider");
+                Part(barrier, Vector3.up * .14f, new Vector3(3, .28f, .62f), stone);
+                Part(barrier, Vector3.up * .55f, new Vector3(2.94f, .54f, .28f), stone);
+                for (int i = -1; i <= 1; i++)
+                    Part(barrier, new Vector3(i, .6f, 0), new Vector3(.37f, .23f, .31f), paint);
+                catalog.concreteBarrierPrefab = barrier.gameObject;
+            }
+            if (!DistrictVisualRefinement.Repeatable(catalog.fireHydrantPrefab))
+            {
+                var hydrant = CreateGroup(staging, "Hydrant");
+                Part(hydrant, Vector3.up * .05f, new Vector3(.39f, .05f, .39f), iron, true);
+                Part(hydrant, Vector3.up * .46f, new Vector3(.24f, .36f, .24f), paint, true);
+                Part(hydrant, Vector3.up * .82f, new Vector3(.31f, .05f, .31f), iron, true);
+                Part(hydrant, Vector3.up * .56f, new Vector3(.16f, .24f, .16f), iron, true);
+                hydrant.GetChild(3).localRotation = Quaternion.Euler(0, 0, 90);
+                catalog.fireHydrantPrefab = hydrant.gameObject;
+            }
+            if (!DistrictVisualRefinement.Repeatable(catalog.chainlinkFencePrefab))
+            {
+                var fence = CreateGroup(staging, "DockRailing");
+                for (int i = -6; i <= 6; i++)
+                    Part(fence, new Vector3(i * .31f, .95f, 0), new Vector3(.05f, 1.9f, .05f), iron);
+                foreach (float y in new[] { .17f, 1.78f })
+                    Part(fence, Vector3.up * y, new Vector3(3.9f, .09f, .1f), iron);
+                catalog.chainlinkFencePrefab = fence.gameObject;
+            }
+        }
+
         private static void CullDetails(Transform root, float cutoff = .025f)
         {
-            if (root.GetComponentInChildren<LODGroup>(true)) return;
+            var authored = root.GetComponentsInChildren<LODGroup>(true);
+            if (authored.Length > 0)
+            {
+                foreach (var lod in authored)
+                {
+                    var levels = lod.GetLODs();
+                    int last = levels.Length - 1;
+                    if (last < 0 || levels[last].screenRelativeTransitionHeight > 0) continue;
+                    levels[last].screenRelativeTransitionHeight = last == 0 ? cutoff :
+                        Mathf.Min(cutoff, levels[last - 1].screenRelativeTransitionHeight * .5f);
+                    lod.SetLODs(levels);
+                }
+                return;
+            }
             var group = root.gameObject.AddComponent<LODGroup>();
             group.SetLODs(new[] { new LOD(cutoff, root.GetComponentsInChildren<Renderer>()) });
             group.RecalculateBounds();
+        }
+
+        internal static void CullStreetModels(Transform district)
+        {
+            foreach (var area in new[] { "StreetFurnitureAndVehicles", "District_SafehouseGarage" })
+            {
+                var group = district.Find(area);
+                if (!group) continue;
+                foreach (Transform item in group)
+                {
+                    if (!item.GetComponentInChildren<MeshRenderer>(true)) continue;
+                    if (item.name.StartsWith("Vehicle_")) CullDetails(item, .033f);
+                    else if (item.name == "Safehouse_GarageBuilding") CullDetails(item, .06f);
+                    else if (item.name.StartsWith("Safehouse_") && item.name != "Safehouse_ShowroomFloor")
+                        CullDetails(item, .022f);
+                }
+            }
+        }
+
+        internal static void FrameGarage(Transform garage, Material steel)
+        {
+            var sign = garage.Find("Safehouse_EntranceSign");
+            if (!sign.TryGetComponent<Renderer>(out var panel) || !panel.sharedMaterial) return;
+            var cyan = panel.sharedMaterial;
+            var portal = CreateGroup(garage, "GaragePortal");
+            portal.localPosition = sign.localPosition;
+            void Part(string label, Vector3 offset, Vector3 size, Material mat, float roll = 0)
+            {
+                var part = CreateVisualBox(portal, label, portal.TransformPoint(offset), size, mat);
+                part.localRotation = Quaternion.Euler(0, 0, roll);
+            }
+
+            // Keep the original luminous rim. A dark face separates the inward pointing arrows.
+            Part("Lintel", new Vector3(0, 0, -.28f), new Vector3(15.3f, .85f, .37f), steel);
+            Part("Inset", new Vector3(0, 0, .17f), new Vector3(5.06f, .57f, .05f), steel);
+            bool canopy = !garage.Find("Safehouse_GarageBuilding");
+            if (canopy)
+                Part("Roof", new Vector3(0, .47f, -8.15f), new Vector3(16, .22f, 16), steel);
+            for (int side = -1; side <= 1; side += 2)
+            {
+                float x = side * 7.45f;
+                Part("Pillar", new Vector3(x, -3.1f, -.25f), new Vector3(.38f, 6.2f, .42f), steel);
+                Part("EdgeLight", new Vector3(x, -2.95f, 0), new Vector3(.09f, 5.3f, .1f), cyan);
+                if (canopy)
+                    Part("RearPillar", new Vector3(x, -2.9f, -15.65f), new Vector3(.38f, 6.5f, .42f), steel);
+                for (int arrow = 0; arrow < 3; arrow++)
+                for (int half = -1; half <= 1; half += 2)
+                    Part("Chevron", new Vector3(side * (.72f + arrow * .65f), half * .1f, .23f),
+                        new Vector3(.35f, .075f, .05f), cyan, side * half * 37);
+            }
+            CullDetails(portal, .056f);
         }
 
         private static void AddShopSign(Transform block, Material neon, WorldBuildResult result)
@@ -46,6 +163,9 @@ namespace NeonDistrict.World
                 new Color(1, .82f, .56f), 3, catalog);
             head.enableInstancing = true;
             result.NeonEmissiveMaterials.Add(head);
+            var sedan = DistrictVisualRefinement.Repeatable(catalog.sedanPrefab) ? catalog.sedanPrefab : null;
+            var parkedCoupe = DistrictVisualRefinement.Repeatable(catalog.sportsCoupePrefab)
+                ? catalog.sportsCoupePrefab : sedan;
             int lamp = 0;
             for (int arm = 0; arm < 4; arm++)
             {
@@ -77,7 +197,7 @@ namespace NeonDistrict.World
                     Place(catalog.concreteBarrierPrefab, "Barrier", 84, 1.6f);
                     for (int i = 0; i < 2; i++)
                     {
-                        var car = i == 0 ? catalog.sedanPrefab : catalog.sportsCoupePrefab;
+                        var car = i == 0 && sedan ? sedan : parkedCoupe;
                         var spot = turn * new Vector3(side * 11, SidewalkHeight, 50 + i * 24);
                         var parked = PlaceGroundedAsset(car, street, $"Vehicle_Parked_{id}_{i}", spot,
                             arm * 90, 4.4f, false, true, ref result.SpawnedVehiclesCount);
@@ -120,7 +240,7 @@ namespace NeonDistrict.World
                 CreateVisualBox(container, "Shell", pos + Vector3.up * 1.3f, new Vector3(6, 2.6f, 2.4f), paint);
                 for (int rib = -5; rib <= 5; rib++)
                     CreateVisualBox(container, "Rib", pos + new Vector3(rib * .55f, 1.3f, 0),
-                        new Vector3(.09f, 2.6f, 2.47f), metal);
+                        new Vector3(.09f, 2.56f, 2.47f), metal);
                 var box = container.gameObject.AddComponent<BoxCollider>();
                 box.center = Vector3.up * 1.3f;
                 box.size = new Vector3(6, 2.6f, 2.47f);

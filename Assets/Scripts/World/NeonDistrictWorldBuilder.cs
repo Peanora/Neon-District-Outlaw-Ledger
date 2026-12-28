@@ -65,11 +65,37 @@ namespace NeonDistrict.World
                 WorldBounds = new Bounds(Vector3.zero, new Vector3(WorldSize, 60f, WorldSize))
             };
 
-            BuildVisualDistrict(result);
+            // Layout uses the catalog's PBR sets directly. Keep its selection local to this build.
+            var refinement = root.AddComponent<DistrictVisualRefinement>();
+            var streetCatalog = refinement.StreetCatalog(catalog);
+            var patterns = new GameObject("StreetPatterns");
+            patterns.SetActive(false);
+            try
+            {
+                PrepareStreetPatterns(patterns.transform, streetCatalog, refinement);
+                result.Catalog = streetCatalog;
+                BuildVisualDistrict(result);
+                result.AsphaltMaterial.enableInstancing = true;
+                foreach (var neon in result.NeonEmissiveMaterials) neon.enableInstancing = true;
+            }
+            finally
+            {
+                result.Catalog = catalog;
+                if (Application.isPlaying)
+                {
+                    Object.Destroy(patterns);
+                    Object.Destroy(streetCatalog);
+                }
+                else
+                {
+                    Object.DestroyImmediate(patterns);
+                    Object.DestroyImmediate(streetCatalog);
+                }
+            }
+            DistrictVisualRefinement.TryApply(root, catalog, out _);
             result.RainAnchor = CreateAnchor(root.transform, "Weather_RainAnchor", new Vector3(0f, 15f, 0f));
             var weatherController = root.AddComponent<DynamicWeatherLightingController>();
             weatherController.AutoDiscoverWorldTargets(root);
-            weatherController.BindWorldMaterials(result);
             weatherController.Initialize(catalog, result.RainAnchor, WeatherMode.ClearDusk);
             result.WeatherController = weatherController;
             ConfigureEnvironmentLighting(catalog);
@@ -88,6 +114,7 @@ namespace NeonDistrict.World
             {
                 controller = worldRoot.AddComponent<DynamicWeatherLightingController>();
             }
+            DistrictVisualRefinement.TryApply(worldRoot, catalog, out _);
             controller.AutoDiscoverWorldTargets(worldRoot);
             controller.Initialize(catalog, controller.RainAnchor, controller.CurrentMode);
             ConfigureEnvironmentLighting(catalog);
@@ -99,6 +126,7 @@ namespace NeonDistrict.World
             var weather = DynamicWeatherLightingController.Instance;
             if (weather && weather.ActiveSkyboxMaterial && RenderSettings.skybox == weather.ActiveSkyboxMaterial)
             {
+                RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Skybox;
                 return;
             }
             if (catalog == null)
@@ -115,6 +143,9 @@ namespace NeonDistrict.World
                     catalog: catalog);
                 if (skyMat != null)
                 {
+                    if (!DistrictVisualRefinement.Usable(skyMat.GetTexture("_MainTex")))
+                        skyMat.SetTexture("_MainTex", DistrictVisualRefinement.Usable(catalog.nightHdriTexture)
+                            ? catalog.nightHdriTexture : null);
                     RenderSettings.skybox = skyMat;
                     DynamicGI.UpdateEnvironment();
                 }
@@ -139,7 +170,8 @@ namespace NeonDistrict.World
             var roadBase = GameObject.CreatePrimitive(PrimitiveType.Cube);
             roadBase.name = "AsphaltRoadbed_200x200";
             roadBase.transform.SetParent(infra, false);
-            ConfigureRoadbed(roadBase.transform);
+            roadBase.transform.position = new Vector3(0f, -0.5f, 0f);
+            roadBase.transform.localScale = new Vector3(WorldSize, 1f, WorldSize);
             roadBase.GetComponent<Renderer>().sharedMaterial = asphaltMat;
 
             // 4 quadrant raised sidewalk slabs (y top = SidewalkHeight, clean separation from y=0 asphalt per G3D-19)
@@ -181,22 +213,7 @@ namespace NeonDistrict.World
 
         }
 
-        private static void ConfigureRoadbed(Transform bed)
-        {
-            bed.SetLocalPositionAndRotation(Vector3.down * .5f, Quaternion.identity);
-            bed.localScale = new Vector3(WorldSize, 1f, WorldSize);
-            if (!bed.TryGetComponent<BoxCollider>(out var surface))
-                surface = bed.gameObject.AddComponent<BoxCollider>();
-            // Only the unit cube should support vehicles, even after rebaking.
-            foreach (var other in bed.GetComponents<Collider>())
-                if (other != surface && !other.isTrigger) other.enabled = false;
-            surface.center = Vector3.zero;
-            surface.size = Vector3.one;
-            surface.isTrigger = false;
-            surface.enabled = true;
-        }
-
-        private static void CreateVisualBox(Transform parent, string name, Vector3 pos, Vector3 scale, Material mat)
+        private static Transform CreateVisualBox(Transform parent, string name, Vector3 pos, Vector3 scale, Material mat)
         {
             var stripe = GameObject.CreatePrimitive(PrimitiveType.Cube);
             stripe.name = name;
@@ -211,6 +228,7 @@ namespace NeonDistrict.World
                 if (Application.isPlaying) Object.Destroy(col);
                 else Object.DestroyImmediate(col);
             }
+            return stripe.transform;
         }
 
         private static void BuildSafehouseGarage(
@@ -249,7 +267,7 @@ namespace NeonDistrict.World
 
             // Clean interior showroom floor slab with realistic mid-gray concrete finish
             var showroomFloorMat = RealisticAssetCatalog.CreateUrpPbrMaterial(
-                "Mat_SafehouseShowroomFloor", catalog.sidewalkPbr, new Vector2(6f, 6f), 0.36f, new Color(0.48f, 0.49f, 0.51f), catalog: catalog);
+                "Mat_SafehouseShowroomFloor", catalog.sidewalkPbr, new Vector2(6f, 6f), 0.36f, new Color(0.72f, 0.74f, 0.76f), catalog: catalog);
             var floor = GameObject.CreatePrimitive(PrimitiveType.Cube);
             floor.name = "Safehouse_ShowroomFloor";
             floor.transform.SetParent(group, false);
@@ -489,7 +507,7 @@ namespace NeonDistrict.World
             }
 
             if (addLodCulling && instance.GetComponentInChildren<Renderer>())
-                CullDetails(instance.transform, .015f);
+                CullDetails(instance.transform, Mathf.Clamp(targetMaxDimension / 125f, .012f, .05f));
 
             counter++;
             return instance;

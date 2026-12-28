@@ -90,8 +90,6 @@ namespace NeonDistrict.UI.Screens
         public void BindSession(GameDomainSession session)
         {
             _session = session;
-            _lastRequestSignature = _lastRequestKey = string.Empty;
-            LastOperationWasReplay = false;
             if (_built)
             {
                 RebuildVehicleRows();
@@ -353,8 +351,8 @@ namespace NeonDistrict.UI.Screens
             _accountsText.text =
                 $"合法可用资金：银行 ¥{acc.Bank:N0}  |  现金 ¥{acc.Cash:N0}   （未清洗黑钱 ¥{acc.Dirty:N0} 不可用于正规购车/修车/赎车）";
 
-            UpdateToggleVisual(_payBankButton, SelectedPaymentAccount == AccountType.Bank);
-            UpdateToggleVisual(_payCashButton, SelectedPaymentAccount == AccountType.Cash);
+            ChineseUiStyleFactory.UpdateToggleVisual(_payBankButton, SelectedPaymentAccount == AccountType.Bank);
+            ChineseUiStyleFactory.UpdateToggleVisual(_payCashButton, SelectedPaymentAccount == AccountType.Cash);
 
             int parked = 0, street = 0, damaged = 0, impounded = 0;
             var owned = _session.Vehicles.GetAllOwnedVehicles();
@@ -496,7 +494,7 @@ namespace NeonDistrict.UI.Screens
             modal.anchorMax = new Vector2(0.94f, 0.94f);
             modal.offsetMin = Vector2.zero;
             modal.offsetMax = Vector2.zero;
-            ChineseUiStyleFactory.AddVerticalLayout(modal.gameObject, 20, 12f);
+            ChineseUiStyleFactory.AddPanelLayout(modal.gameObject, 20, 12f);
 
             var header = new GameObject("Header", typeof(RectTransform), typeof(HorizontalLayoutGroup));
             header.transform.SetParent(modal, false);
@@ -508,7 +506,7 @@ namespace NeonDistrict.UI.Screens
             hLayout.childForceExpandWidth = true;
 
             var title = ChineseUiStyleFactory.CreateText("Title", header.transform, "安全屋车库终端  //  改装 · 保险理赔 · 扣押赎回 · 休息切换天气", 20, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft, FontStyle.Bold);
-            title.GetComponent<LayoutElement>().flexibleWidth = 1f;
+            title.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
 
             _safehouseRestButton = ChineseUiStyleFactory.CreateButton("Btn_SafehouseRest", header.transform, "安全屋休息 (切换霓虹雨夜)", () => TriggerSafehouseRestWeatherToggle(), ChineseUiStyleFactory.ButtonAccent, 13, 36f);
             _safehouseRestButton.GetComponent<LayoutElement>().preferredWidth = 210f;
@@ -518,11 +516,11 @@ namespace NeonDistrict.UI.Screens
             _payCashButton = ChineseUiStyleFactory.CreateButton("Btn_GaragePayCash", header.transform, "现金付款", () => SetPaymentAccount(AccountType.Cash), ChineseUiStyleFactory.ButtonNormal, 14, 36f);
             _payCashButton.GetComponent<LayoutElement>().preferredWidth = 96f;
 
-            var closeBtn = ChineseUiStyleFactory.CreateButton("Btn_CloseGarage", header.transform, "返回实机 HUD (ESC)", () => _uiController?.TransitionTo(UiScreenState.GameplayHud), ChineseUiStyleFactory.ButtonNormal, 14, 36f);
+            var closeBtn = ChineseUiStyleFactory.CreateButton("Btn_CloseGarage", header.transform, "返回游戏 (ESC)", () => _uiController?.TransitionTo(UiScreenState.GameplayHud), ChineseUiStyleFactory.ButtonNormal, 14, 36f);
             closeBtn.GetComponent<LayoutElement>().preferredWidth = 170f;
 
-            _accountsText = ChineseUiStyleFactory.CreateText("Accounts", modal, string.Empty, 14, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft);
-            _accountsText.GetComponent<LayoutElement>().minHeight = 22f;
+            _accountsText = ChineseUiStyleFactory.CreateText("Accounts", modal, string.Empty, 16, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft);
+            _accountsText.gameObject.AddComponent<LayoutElement>().minHeight = 22f;
 
             var summaryRow = new GameObject("SummaryWeatherRow", typeof(RectTransform), typeof(HorizontalLayoutGroup));
             summaryRow.transform.SetParent(modal, false);
@@ -533,22 +531,21 @@ namespace NeonDistrict.UI.Screens
             sr.childControlHeight = true;
             sr.childForceExpandWidth = true;
 
-            _summaryText = ChineseUiStyleFactory.CreateText("Summary", summaryRow.transform, string.Empty, 14, ChineseUiStyleFactory.AccentAmber, TextAnchor.MiddleLeft, FontStyle.Bold);
-            _summaryText.GetComponent<LayoutElement>().flexibleWidth = 1f;
+            _summaryText = ChineseUiStyleFactory.CreateText("Summary", summaryRow.transform, string.Empty, 16, ChineseUiStyleFactory.AccentAmber, TextAnchor.MiddleLeft, FontStyle.Bold);
+            _summaryText.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
 
-            _weatherStatusText = ChineseUiStyleFactory.CreateText("WeatherStatus", summaryRow.transform, "当前大气天气：晴朗黄昏", 14, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleRight, FontStyle.Bold);
-            _weatherStatusText.GetComponent<LayoutElement>().preferredWidth = 260f;
+            _weatherStatusText = ChineseUiStyleFactory.CreateText("WeatherStatus", summaryRow.transform, "当前大气天气：晴朗黄昏", 16, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleRight, FontStyle.Bold);
+            _weatherStatusText.gameObject.AddComponent<LayoutElement>().preferredWidth = 260f;
 
-            _lastSettlementText = ChineseUiStyleFactory.CreateText("LastSettlement", modal, "理赔结算摘要：尚未发生修车或扣押赎回结算。", 13, ChineseUiStyleFactory.AccentEmerald, TextAnchor.MiddleLeft);
-            _lastSettlementText.GetComponent<LayoutElement>().minHeight = 20f;
+            _lastSettlementText = ChineseUiStyleFactory.CreateText("LastSettlement", modal, "理赔结算摘要：尚未发生修车或扣押赎回结算。", 16, ChineseUiStyleFactory.AccentEmerald, TextAnchor.MiddleLeft);
+            _lastSettlementText.gameObject.AddComponent<LayoutElement>().minHeight = 20f;
 
             var listPanel = ChineseUiStyleFactory.CreatePanel("VehicleListPanel", modal, ChineseUiStyleFactory.PanelCardBg, ChineseUiStyleFactory.BorderSubtle);
             listPanel.gameObject.AddComponent<LayoutElement>().flexibleHeight = 1f;
-            ChineseUiStyleFactory.AddVerticalLayout(listPanel.gameObject, 0, 0f);
-            _listRoot = ChineseUiStyleFactory.CreateScrollList("Vehicles", listPanel, 14, 10f);
+            _listRoot = ChineseUiStyleFactory.AddScrollContent(listPanel, 14, 10f);
 
-            _statusText = ChineseUiStyleFactory.CreateText("GarageStatus", modal, "提示：损毁待修或警方扣押载具解除异常前禁止调度出库；高频连点已接入请求级幂等防重。", 14, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft);
-            _statusText.GetComponent<LayoutElement>().minHeight = 24f;
+            _statusText = ChineseUiStyleFactory.CreateText("GarageStatus", modal, "滚轮浏览车辆。购车后选择出库驾驶，损毁或扣押的车辆需先修复或赎回。", 16, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft);
+            _statusText.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
         }
 
         private void RebuildVehicleRows()
@@ -556,9 +553,7 @@ namespace NeonDistrict.UI.Screens
             if (_listRoot == null) return;
             for (int i = _listRoot.childCount - 1; i >= 0; i--)
             {
-                var oldRow = _listRoot.GetChild(i).gameObject;
-                oldRow.SetActive(false);
-                Destroy(oldRow);
+                Destroy(_listRoot.GetChild(i).gameObject);
             }
             _rows.Clear();
 
@@ -570,7 +565,7 @@ namespace NeonDistrict.UI.Screens
                 var cfg = vehicles[i];
                 var card = ChineseUiStyleFactory.CreatePanel($"VehicleCard_{cfg.Id}", _listRoot, new Color(0.08f, 0.12f, 0.20f, 0.94f), ChineseUiStyleFactory.BorderSubtle);
                 card.gameObject.AddComponent<LayoutElement>().minHeight = 164f;
-                ChineseUiStyleFactory.AddVerticalLayout(card.gameObject, 10, 5f);
+                ChineseUiStyleFactory.AddPanelLayout(card.gameObject, 10, 5f);
 
                 var topLine = new GameObject("TopLine", typeof(RectTransform), typeof(HorizontalLayoutGroup));
                 topLine.transform.SetParent(card, false);
@@ -581,13 +576,13 @@ namespace NeonDistrict.UI.Screens
                 tl.childForceExpandWidth = true;
 
                 var titleTxt = ChineseUiStyleFactory.CreateText("Title", topLine.transform, cfg.DisplayName, 16, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft, FontStyle.Bold);
-                var stateTxt = ChineseUiStyleFactory.CreateText("State", topLine.transform, string.Empty, 14, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleRight);
+                var stateTxt = ChineseUiStyleFactory.CreateText("State", topLine.transform, string.Empty, 16, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleRight);
 
-                var statsTxt = ChineseUiStyleFactory.CreateText("Stats", card, string.Empty, 13, ChineseUiStyleFactory.TextSecondary, TextAnchor.MiddleLeft);
-                statsTxt.GetComponent<LayoutElement>().minHeight = 18f;
+                var statsTxt = ChineseUiStyleFactory.CreateText("Stats", card, string.Empty, 16, ChineseUiStyleFactory.TextSecondary, TextAnchor.MiddleLeft);
+                statsTxt.gameObject.AddComponent<LayoutElement>().minHeight = 18f;
 
-                var settlementPreviewTxt = ChineseUiStyleFactory.CreateText("SettlementPreview", card, string.Empty, 12, ChineseUiStyleFactory.AccentEmerald, TextAnchor.MiddleLeft);
-                settlementPreviewTxt.GetComponent<LayoutElement>().minHeight = 18f;
+                var settlementPreviewTxt = ChineseUiStyleFactory.CreateText("SettlementPreview", card, string.Empty, 16, ChineseUiStyleFactory.AccentEmerald, TextAnchor.MiddleLeft);
+                settlementPreviewTxt.gameObject.AddComponent<LayoutElement>().minHeight = 18f;
 
                 var btnRow = new GameObject("Actions", typeof(RectTransform), typeof(HorizontalLayoutGroup));
                 btnRow.transform.SetParent(card, false);
@@ -674,13 +669,6 @@ namespace NeonDistrict.UI.Screens
             if (btn == null) return;
             var txt = btn.GetComponentInChildren<Text>();
             if (txt != null) txt.text = label;
-        }
-
-        private static void UpdateToggleVisual(Button btn, bool active)
-        {
-            if (btn == null) return;
-            var img = btn.GetComponent<Image>();
-            if (img != null) img.color = active ? ChineseUiStyleFactory.ButtonAccent : ChineseUiStyleFactory.ButtonNormal;
         }
 
         public static string FormatState(VehicleState state)

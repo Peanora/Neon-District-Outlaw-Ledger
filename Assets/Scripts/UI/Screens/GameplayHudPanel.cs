@@ -5,7 +5,6 @@ using NeonDistrict.Core;
 using NeonDistrict.Core.Contracts;
 using NeonDistrict.Core.Economy;
 using NeonDistrict.Core.Models;
-using NeonDistrict.Gameplay.Combat;
 using NeonDistrict.Gameplay.Player;
 using NeonDistrict.UI.Core;
 using NeonDistrict.World;
@@ -29,12 +28,6 @@ namespace NeonDistrict.UI.Screens
         private GameDomainSession _boundSession;
         private bool _built;
         private bool _onboardingDismissed;
-        private WeaponCombatController _combat;
-        private Camera _worldCamera;
-        private FloatingDamagePresenter _damage;
-        private readonly RectTransform[] _arms = new RectTransform[4];
-        private Text _hitMarker;
-        private float _hitUntil;
 
         // Minimap
         private RectTransform _radarFieldRt;
@@ -71,6 +64,8 @@ namespace NeonDistrict.UI.Screens
         private GameObject _onboardingRoot;
         private Text _onboardingTitleText;
         private Text _onboardingBodyText;
+        private Text _attackFeedback;
+        private float _feedbackUntil;
 
         // Bottom-right: Weapon & Driving
         private Text _weaponNameText;
@@ -92,6 +87,8 @@ namespace NeonDistrict.UI.Screens
         public GameObject RootObject => gameObject;
         public bool IsVisible => gameObject.activeSelf;
         public HudSnapshot CurrentSnapshot => _snapshot;
+        public GameplayHintState CurrentHints { get; private set; }
+        public string DisplayedAttackFeedback => _attackFeedback ? _attackFeedback.text : string.Empty;
 
         public GameObject DrivingPanelRoot => _drivingPanelRoot;
         public GameObject ContextPromptRoot => _contextPromptRoot;
@@ -156,13 +153,59 @@ namespace NeonDistrict.UI.Screens
         {
             _onboardingDismissed = !visible;
             _snapshot.ShowOnboarding = visible;
-            if (_onboardingRoot != null)
-            {
-                _onboardingRoot.SetActive(visible);
-            }
+            if (_built) ApplyHints(CurrentHints);
+        }
+
+        public void ApplyHints(GameplayHintState state)
+        {
+            CurrentHints = state;
+            _snapshot.OnboardingTitle = state.PrimaryHint;
+            _snapshot.OnboardingBody = state.SecondaryHint;
+            if (!_built) return;
+            _drivingPanelRoot.SetActive(state.Driving);
+            _speedText.text = state.Driving ? $"{Mathf.RoundToInt(state.SpeedKph)} KM/H" : string.Empty;
+            if (state.Driving) _attackFeedback.text = string.Empty;
+
+            bool title = !string.IsNullOrEmpty(state.PrimaryHint);
+            bool body = !string.IsNullOrEmpty(state.SecondaryHint);
+            bool visible = !_onboardingDismissed && _snapshot.ShowOnboarding && (title || body);
+            if (_onboardingRoot.activeSelf == visible && _onboardingTitleText.gameObject.activeSelf == title &&
+                _onboardingBodyText.gameObject.activeSelf == body && _onboardingTitleText.text == state.PrimaryHint &&
+                _onboardingBodyText.text == state.SecondaryHint) return;
+            _onboardingTitleText.text = state.PrimaryHint;
+            _onboardingBodyText.text = state.SecondaryHint;
+            _onboardingTitleText.gameObject.SetActive(title);
+            _onboardingBodyText.gameObject.SetActive(body);
+            _onboardingRoot.SetActive(visible);
+            if (!visible) return;
+
+            float bodyHeight = body ? Mathf.Max(22f, _onboardingBodyText.preferredHeight) : 0f;
+            _onboardingBodyText.rectTransform.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, bodyHeight);
+            ((RectTransform)_onboardingRoot.transform).SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical,
+                20f + (title ? 20f : 0f) + (title && body ? 4f : 0f) + bodyHeight);
+        }
+
+        internal void ShowAttackFeedback(string label, bool hit)
+        {
+            if (!_built || !isActiveAndEnabled) return;
+            _attackFeedback.text = label;
+            _attackFeedback.color = hit ? ChineseUiStyleFactory.AccentAmber : ChineseUiStyleFactory.TextPrimary;
+            _feedbackUntil = Time.time + (hit ? 0.32f : 0.18f);
+        }
+
+        private void OnDisable()
+        {
+            if (_attackFeedback) _attackFeedback.text = string.Empty;
         }
 
         public void ApplySnapshot(HudSnapshot snapshot)
+        {
+            if (snapshot == null) return;
+            ApplySnapshot(snapshot, GameplayHintState.Compose(snapshot.IsDriving, false, false,
+                snapshot.SpeedKmh, snapshot.OnboardingTitle, snapshot.OnboardingBody));
+        }
+
+        internal void ApplySnapshot(HudSnapshot snapshot, GameplayHintState hints)
         {
             if (snapshot == null) return;
             _snapshot = snapshot;
@@ -262,13 +305,9 @@ namespace NeonDistrict.UI.Screens
             ApplyWeatherAndAlertDisplay(snapshot);
 
             // Driving Telemetry (auto-appear when driving)
-            if (snapshot.IsDriving && !_drivingPanelRoot.activeSelf)
-                ClearCombatFeedback();
-            _drivingPanelRoot.SetActive(snapshot.IsDriving);
             if (snapshot.IsDriving)
             {
                 _vehicleNameText.text = string.IsNullOrWhiteSpace(snapshot.VehicleName) ? "载具驾驶中" : snapshot.VehicleName;
-                _speedText.text = $"{Mathf.Max(0, Mathf.RoundToInt(snapshot.SpeedKmh))} KM/H";
                 _nitroFill.fillAmount = Mathf.Clamp01(snapshot.NitroNormalized);
                 _durabilityFill.fillAmount = Mathf.Clamp01(snapshot.VehicleDurabilityNormalized);
                 _durabilityFill.color = snapshot.VehicleDurabilityNormalized < 0.3f
@@ -280,37 +319,32 @@ namespace NeonDistrict.UI.Screens
             // Context Prompt
             bool hasPrompt = !string.IsNullOrWhiteSpace(snapshot.ContextPromptAction);
             _contextPromptRoot.SetActive(hasPrompt);
-            if (!hasPrompt)
-            {
-                _contextKeyText.text = _contextActionText.text = string.Empty;
-            }
             if (hasPrompt)
             {
                 string keyLabel = string.IsNullOrWhiteSpace(snapshot.ContextPromptKey) ? "E" : snapshot.ContextPromptKey;
                 ChineseUiStyleFactory.UpdateKeycapBadge(_contextPromptRect, _contextKeyText, _contextActionText, keyLabel, snapshot.ContextPromptAction, 160f);
             }
-
-            // Onboarding
-            bool showGuide = snapshot.ShowOnboarding && !_onboardingDismissed;
-            _onboardingRoot.SetActive(showGuide);
-            if (showGuide)
+            else
             {
-                _onboardingTitleText.text = snapshot.OnboardingTitle;
-                _onboardingBodyText.text = snapshot.OnboardingBody;
+                _contextKeyText.text = _contextActionText.text = string.Empty;
             }
 
+            ApplyHints(hints);
             UpdateRadarMinimap(snapshot);
         }
 
         private void Update()
         {
             if (!_built || !IsVisible) return;
+            if (_attackFeedback.text.Length > 0 && Time.time >= _feedbackUntil)
+                _attackFeedback.text = string.Empty;
 
             bool dirty = false;
-            if (_boundPlayer != null && !_snapshot.IsDriving)
+            if (_boundPlayer != null)
             {
                 _snapshot.PlayerWorldPosition = _boundPlayer.transform.position;
-                _snapshot.PlayerYawDegrees = _boundPlayer.transform.eulerAngles.y;
+                _snapshot.PlayerYawDegrees = _boundPlayer.FollowCamera != null
+                    ? _boundPlayer.FollowCamera.transform.eulerAngles.y : _boundPlayer.transform.eulerAngles.y;
                 dirty = true;
             }
 
@@ -354,7 +388,7 @@ namespace NeonDistrict.UI.Screens
 
             if (dirty)
             {
-                ApplySnapshot(_snapshot);
+                ApplySnapshot(_snapshot, CurrentHints);
             }
         }
 
@@ -368,84 +402,23 @@ namespace NeonDistrict.UI.Screens
         {
             if (_built)
             {
-                ApplySnapshot(_snapshot);
+                ApplySnapshot(_snapshot, CurrentHints);
             }
-        }
-
-        public void BindCombatFeedback(WeaponCombatController source, Camera worldCamera)
-        {
-            if (source && source == _combat && worldCamera == _worldCamera) return;
-            if (_combat) _combat.FeedbackPublished -= OnCombatFeedback;
-            ClearCombatFeedback();
-            _worldCamera = source ? worldCamera : null;
-            _combat = source;
-            if (_combat) _combat.FeedbackPublished += OnCombatFeedback;
-        }
-
-        private void OnCombatFeedback(CombatFeedback feedback)
-        {
-            if (!_built || !isActiveAndEnabled || _snapshot.IsDriving ||
-                !feedback.Fired || !feedback.HitEnemy || feedback.ActualDamage <= 0) return;
-            _hitUntil = Time.unscaledTime + .18f;
-            _hitMarker.gameObject.SetActive(true);
-            _damage.TryShow(feedback, _worldCamera);
-        }
-
-        private void LateUpdate()
-        {
-            if (!_built) return;
-            SetSpread(_combat && !_snapshot.IsDriving ? _combat.CurrentRecoil : 0);
-            if (_hitMarker.gameObject.activeSelf && Time.unscaledTime >= _hitUntil)
-                _hitMarker.gameObject.SetActive(false);
-        }
-
-        private void ClearCombatFeedback()
-        {
-            if (!_built) return;
-            _damage.Clear();
-            _hitMarker.gameObject.SetActive(false);
-            SetSpread(0);
-        }
-
-        private void OnDisable() => ClearCombatFeedback();
-
-        private void OnDestroy()
-        {
-            if (_combat) _combat.FeedbackPublished -= OnCombatFeedback;
-        }
-
-        private void SetSpread(float recoil)
-        {
-            float radius = 12f + recoil * 3f;
-            _arms[0].anchoredPosition = Vector2.left * radius;
-            _arms[1].anchoredPosition = Vector2.right * radius;
-            _arms[2].anchoredPosition = Vector2.up * radius;
-            _arms[3].anchoredPosition = Vector2.down * radius;
         }
 
         private void BuildCenterCrosshair()
         {
-            _damage = gameObject.GetComponent<FloatingDamagePresenter>() ?? gameObject.AddComponent<FloatingDamagePresenter>();
-            for (int i = 0; i < _arms.Length; i++)
-            {
-                var arm = ChineseUiStyleFactory.CreatePanel($"CrosshairArm{i}", transform, Color.white);
-                arm.anchorMin = arm.anchorMax = Vector2.one * .5f;
-                arm.sizeDelta = i < 2 ? new Vector2(9, 2) : new Vector2(2, 9);
-                arm.GetComponent<Image>().raycastTarget = false;
-                arm.gameObject.AddComponent<Shadow>();
-                _arms[i] = arm;
-            }
-            SetSpread(0);
             var dot = ChineseUiStyleFactory.CreatePanel("CrosshairDot", transform, new Color(1f, 1f, 1f, 0.72f));
             dot.anchorMin = new Vector2(0.5f, 0.5f);
             dot.anchorMax = new Vector2(0.5f, 0.5f);
             dot.sizeDelta = new Vector2(5f, 5f);
             dot.GetComponent<Image>().raycastTarget = false;
-            _hitMarker = ChineseUiStyleFactory.CreateText("HitMarker", transform, "×", 38,
-                ChineseUiStyleFactory.AccentCrimson, TextAnchor.MiddleCenter, FontStyle.Bold);
-            _hitMarker.rectTransform.sizeDelta = new Vector2(64, 64);
-            _hitMarker.gameObject.AddComponent<Outline>();
-            _hitMarker.gameObject.SetActive(false);
+
+            _attackFeedback = ChineseUiStyleFactory.CreateText("AttackFeedback", transform, string.Empty,
+                17, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleCenter, FontStyle.Bold);
+            _attackFeedback.rectTransform.sizeDelta = new Vector2(88f, 28f);
+            _attackFeedback.rectTransform.anchoredPosition = new Vector2(0f, -38f);
+            _attackFeedback.gameObject.AddComponent<Outline>().effectColor = ChineseUiStyleFactory.PanelBg;
         }
 
         private void BuildRadarMinimap()
@@ -618,13 +591,13 @@ namespace NeonDistrict.UI.Screens
             guideCard.anchorMax = new Vector2(0f, 0f);
             guideCard.pivot = new Vector2(0f, 0f);
             guideCard.anchoredPosition = new Vector2(20f, 134f);
-            guideCard.sizeDelta = new Vector2(360f, 92f);
+            guideCard.sizeDelta = new Vector2(388f, 116f);
             ChineseUiStyleFactory.AddVerticalLayout(guideCard.gameObject, 10, 4f);
 
-            _onboardingTitleText = ChineseUiStyleFactory.CreateText("GuideTitle", guideCard, "新手引导", 14, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft, FontStyle.Bold);
+            _onboardingTitleText = ChineseUiStyleFactory.CreateText("GuideTitle", guideCard, "新手引导", 17, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft, FontStyle.Bold);
             _onboardingTitleText.rectTransform.sizeDelta = new Vector2(0f, 20f);
-            _onboardingBodyText = ChineseUiStyleFactory.CreateText("GuideBody", guideCard, string.Empty, 12, ChineseUiStyleFactory.TextSecondary, TextAnchor.UpperLeft);
-            _onboardingBodyText.rectTransform.sizeDelta = new Vector2(0f, 48f);
+            _onboardingBodyText = ChineseUiStyleFactory.CreateText("GuideBody", guideCard, string.Empty, 16, ChineseUiStyleFactory.TextPrimary, TextAnchor.UpperLeft);
+            _onboardingBodyText.rectTransform.sizeDelta = new Vector2(368f, 70f);
 
             _onboardingRoot = guideCard.gameObject;
         }

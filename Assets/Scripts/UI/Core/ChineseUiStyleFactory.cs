@@ -20,68 +20,93 @@ namespace NeonDistrict.UI.Core
         public static readonly Color AccentCrimson = new Color(0.94f, 0.27f, 0.27f, 1f);
         public static readonly Color AccentEmerald = new Color(0.06f, 0.73f, 0.51f, 1f);
         public static readonly Color TextPrimary = new Color(0.95f, 0.97f, 1.0f, 1f);
-        public static readonly Color TextSecondary = new Color(0.68f, 0.76f, 0.86f, 1f);
+        public static readonly Color TextSecondary = new Color(0.77f, 0.83f, 0.92f, 1f);
         public static readonly Color ButtonNormal = new Color(0.11f, 0.17f, 0.27f, 0.96f);
-        public static readonly Color ButtonHover = new Color(0.16f, 0.26f, 0.40f, 0.98f);
-        public static readonly Color ButtonAccent = new Color(0.08f, 0.45f, 0.58f, 0.98f);
+        public static readonly Color ButtonHover = new Color(0.15f, 0.32f, 0.46f, 1f);
+        public static readonly Color ButtonAccent = new Color(0.02f, 0.39f, 0.50f, 1f);
         public static readonly Color ButtonDanger = new Color(0.55f, 0.14f, 0.18f, 0.96f);
 
         private static readonly string[] PreferredChineseOsFonts =
         {
             "Microsoft YaHei UI",
             "Microsoft YaHei",
+            "微软雅黑",
             "SimHei",
+            "黑体",
             "DengXian",
             "PingFang SC",
             "Noto Sans CJK SC",
+            "Noto Sans SC",
             "Source Han Sans SC",
-            "Arial"
+            "SimSun",
+            "宋体"
         };
 
+        private const string RequiredGlyphs =
+            "霓虹街区法外账本主菜单新建游戏基础设置退出读取保存删除档槽位暂停继续返回完成" +
+            "鼠标灵敏度音量画质新手引导开启关闭移动跳跃瞄准射击驾驶车辆上下刹转向加速" +
+            "安全屋终端现金银行黑钱洗钱战术地图合约军械配装武器弹药护甲生命通缉星级车库购入出修复" +
+            "天气晴朗黄昏雨夜总核查刷新收起系统一致性0123456789WASDEF";
         private static Font _cachedChineseFont;
+        private static bool _fontUnavailable;
         private static Sprite _cachedWhiteSprite;
         private static readonly Dictionary<string, Texture2D> KeycapTextureCache =
             new Dictionary<string, Texture2D>(StringComparer.OrdinalIgnoreCase);
 
-        public static Font GetChineseFont()
+        private static bool SupportsUi(Font font)
         {
-            if (_cachedChineseFont != null)
-            {
-                return _cachedChineseFont;
-            }
+            if (!font || !font.dynamic) return false;
+            foreach (char glyph in RequiredGlyphs)
+                if (!font.HasCharacter(glyph)) return false;
+            return true;
+        }
+
+        public static bool TryResolveReadableFont(out Font font)
+        {
+            font = _cachedChineseFont;
+            if (font) return true;
+            font = null;
+            if (_fontUnavailable) return false;
+
+            foreach (var bundled in Resources.LoadAll<Font>("Fonts"))
+                if (SupportsUi(bundled))
+                {
+                    font = _cachedChineseFont = bundled;
+                    return true;
+                }
 
             try
             {
-                string[] installed = Font.GetOSInstalledFontNames();
-                var chosen = new List<string>();
-                if (installed != null && installed.Length > 0)
+                var installed = new HashSet<string>(Font.GetOSInstalledFontNames() ?? Array.Empty<string>(),
+                    StringComparer.OrdinalIgnoreCase);
+                foreach (var name in PreferredChineseOsFonts)
                 {
-                    var installedSet = new HashSet<string>(installed, StringComparer.OrdinalIgnoreCase);
-                    foreach (string candidate in PreferredChineseOsFonts)
+                    if (!installed.Contains(name)) continue;
+                    var candidate = Font.CreateDynamicFontFromOSFont(name, 20);
+                    if (SupportsUi(candidate))
                     {
-                        if (installedSet.Contains(candidate))
-                        {
-                            chosen.Add(candidate);
-                        }
+                        font = _cachedChineseFont = candidate;
+                        return true;
                     }
-                }
-
-                if (chosen.Count > 0)
-                {
-                    _cachedChineseFont = Font.CreateDynamicFontFromOSFont(chosen.ToArray(), 20);
+                    if (!candidate) continue;
+                    if (Application.isPlaying) UnityEngine.Object.Destroy(candidate);
+                    else UnityEngine.Object.DestroyImmediate(candidate);
                 }
             }
-            catch
+            catch (UnityException ex)
             {
-                _cachedChineseFont = null;
+                Debug.LogWarning($"无法访问系统字体：{ex.Message}");
             }
 
-            if (_cachedChineseFont == null)
-            {
-                _cachedChineseFont = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
-            }
+            _fontUnavailable = true;
+            Debug.LogWarning("缺少可显示简体中文的动态字体。请安装微软雅黑或将中文字体放入 Resources/Fonts。");
+            return false;
+        }
 
-            return _cachedChineseFont;
+        public static Font GetChineseFont()
+        {
+            TryResolveReadableFont(out var font);
+            return font;
         }
 
         public static Sprite GetWhiteSprite()
@@ -130,69 +155,44 @@ namespace NeonDistrict.UI.Core
             return tex;
         }
 
-        private static GameObject CreateUiNode(string name, Transform parent)
-        {
-            var go = new GameObject(name);
-#if UNITY_EDITOR
-            // Move the empty object before RectTransform or UI callbacks can affect the active scene.
-            if (!Application.isPlaying && parent != null && go.scene != parent.gameObject.scene)
-            {
-                try
-                {
-                    UnityEngine.SceneManagement.SceneManager.MoveGameObjectToScene(go, parent.gameObject.scene);
-                }
-                catch
-                {
-                    UnityEngine.Object.DestroyImmediate(go);
-                    throw;
-                }
-            }
-#endif
-            go.AddComponent<RectTransform>().SetParent(parent, false);
-            return go;
-        }
-
         public static Canvas CreateRootCanvas(string name, Transform parent = null, int sortingOrder = 20)
         {
-            var go = CreateUiNode(name, parent);
-            var canvas = go.AddComponent<Canvas>();
+            var go = new GameObject(name, typeof(RectTransform), typeof(Canvas), typeof(CanvasScaler), typeof(GraphicRaycaster));
+            if (parent != null)
+            {
+                go.transform.SetParent(parent, false);
+            }
+
+            var canvas = go.GetComponent<Canvas>();
             canvas.renderMode = RenderMode.ScreenSpaceOverlay;
             canvas.sortingOrder = sortingOrder;
-            canvas.pixelPerfect = false;
+            canvas.pixelPerfect = true;
 
-            var scaler = go.AddComponent<CanvasScaler>();
-            go.AddComponent<GraphicRaycaster>();
+            var scaler = go.GetComponent<CanvasScaler>();
             scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
             scaler.referenceResolution = new Vector2(1920f, 1080f);
-            // Keep the full design area available on both narrow and ultrawide screens.
-            scaler.screenMatchMode = CanvasScaler.ScreenMatchMode.Expand;
+            scaler.screenMatchMode = CanvasScaler.ScreenMatchMode.MatchWidthOrHeight;
+            scaler.matchWidthOrHeight = 0.75f;
 
             return canvas;
         }
 
         public static EventSystem EnsureEventSystem()
         {
-            var existing = UnityEngine.Object.FindFirstObjectByType<EventSystem>();
-            if (existing != null)
-            {
+            var es = EventSystem.current;
+            if (!es) es = UnityEngine.Object.FindFirstObjectByType<EventSystem>();
+            if (es == null) es = new GameObject("NeonDistrict_EventSystem").AddComponent<EventSystem>();
+            var go = es.gameObject;
+            es.enabled = true;
 #if ENABLE_INPUT_SYSTEM
-                if (existing.GetComponent<InputSystemUIInputModule>() == null)
-                {
-                    var legacy = existing.GetComponent<StandaloneInputModule>();
-                    if (legacy != null) UnityEngine.Object.Destroy(legacy);
-                    existing.gameObject.AddComponent<InputSystemUIInputModule>();
-                }
-#endif
-                return existing;
-            }
-
-            var go = new GameObject("NeonDistrict_EventSystem", typeof(EventSystem));
-            var es = go.GetComponent<EventSystem>();
-#if ENABLE_INPUT_SYSTEM
-            go.AddComponent<InputSystemUIInputModule>();
+            var legacy = go.GetComponent<StandaloneInputModule>();
+            if (legacy) legacy.enabled = false;
+            if (!go.TryGetComponent(out InputSystemUIInputModule module)) module = go.AddComponent<InputSystemUIInputModule>();
+            if (module.actionsAsset == null) module.AssignDefaultActions();
 #else
-            go.AddComponent<StandaloneInputModule>();
+            if (!go.TryGetComponent(out StandaloneInputModule module)) module = go.AddComponent<StandaloneInputModule>();
 #endif
+            module.enabled = true;
             return es;
         }
 
@@ -202,9 +202,10 @@ namespace NeonDistrict.UI.Core
             Color backgroundColor,
             Color? borderColor = null)
         {
-            var go = CreateUiNode(name, parent);
+            var go = new GameObject(name, typeof(RectTransform), typeof(Image));
+            go.transform.SetParent(parent, false);
             var rt = go.GetComponent<RectTransform>();
-            var img = go.AddComponent<Image>();
+            var img = go.GetComponent<Image>();
             img.sprite = GetWhiteSprite();
             img.type = Image.Type.Simple;
             img.color = backgroundColor;
@@ -221,7 +222,8 @@ namespace NeonDistrict.UI.Core
 
         public static RectTransform CreateStretchContainer(string name, Transform parent)
         {
-            var go = CreateUiNode(name, parent);
+            var go = new GameObject(name, typeof(RectTransform));
+            go.transform.SetParent(parent, false);
             var rt = go.GetComponent<RectTransform>();
             StretchFull(rt);
             return rt;
@@ -244,12 +246,11 @@ namespace NeonDistrict.UI.Core
             TextAnchor alignment = TextAnchor.MiddleLeft,
             FontStyle style = FontStyle.Normal)
         {
-            var go = CreateUiNode(name, parent);
-            var text = go.AddComponent<Text>();
+            var go = new GameObject(name, typeof(RectTransform), typeof(Text));
+            go.transform.SetParent(parent, false);
+            var text = go.GetComponent<Text>();
             text.font = GetChineseFont();
             text.text = content ?? string.Empty;
-            if (parent != null && parent.TryGetComponent<LayoutGroup>(out _))
-                fontSize = Mathf.Max(16, fontSize);
             text.fontSize = fontSize;
             text.color = color;
             text.alignment = alignment;
@@ -258,11 +259,6 @@ namespace NeonDistrict.UI.Core
             text.verticalOverflow = VerticalWrapMode.Overflow;
             text.supportRichText = true;
             text.raycastTarget = false;
-            // Equal priority lets Text's measured, wrapped height exceed the line minimum.
-            var metrics = go.AddComponent<LayoutElement>();
-            metrics.layoutPriority = 0;
-            metrics.minHeight = Mathf.Ceil(fontSize * 1.4f);
-            metrics.preferredHeight = metrics.minHeight;
             return text;
         }
 
@@ -275,14 +271,10 @@ namespace NeonDistrict.UI.Core
             int fontSize = 18,
             float height = 42f)
         {
-            var go = CreateUiNode(name, parent);
-            go.AddComponent<Image>();
-            go.AddComponent<Button>();
+            var go = new GameObject(name, typeof(RectTransform), typeof(Image), typeof(Button));
+            go.transform.SetParent(parent, false);
 
             var rt = go.GetComponent<RectTransform>();
-            if (parent != null && parent.TryGetComponent<LayoutGroup>(out _))
-                fontSize = Mathf.Max(16, fontSize);
-            height = Mathf.Max(height, Mathf.Ceil(fontSize * 1.4f) + 4f);
             rt.sizeDelta = new Vector2(180f, height);
 
             var le = go.AddComponent<LayoutElement>();
@@ -291,8 +283,7 @@ namespace NeonDistrict.UI.Core
 
             var img = go.GetComponent<Image>();
             img.sprite = GetWhiteSprite();
-            Color baseColor = normalColor ?? ButtonNormal;
-            img.color = baseColor;
+            img.color = Color.white;
 
             var outline = go.AddComponent<Outline>();
             outline.effectColor = BorderSubtle;
@@ -300,38 +291,33 @@ namespace NeonDistrict.UI.Core
 
             var btn = go.GetComponent<Button>();
             btn.targetGraphic = img;
-            var colors = btn.colors;
-            colors.normalColor = Color.white;
-            colors.highlightedColor = new Color(1.18f, 1.18f, 1.18f, 1f);
-            colors.pressedColor = new Color(0.82f, 0.88f, 0.95f, 1f);
-            colors.disabledColor = new Color(0.45f, 0.48f, 0.52f, 0.7f);
-            colors.colorMultiplier = 1f;
-            colors.fadeDuration = 0.08f;
-            btn.colors = colors;
+            ApplyButtonColors(btn, normalColor ?? ButtonNormal);
 
             if (onClick != null)
             {
                 btn.onClick.AddListener(() => onClick());
             }
 
-            var txt = CreateText("Label", go.transform, label, fontSize, TextPrimary, TextAnchor.MiddleCenter, FontStyle.Bold);
-            float labelWidth = Mathf.Ceil(txt.preferredWidth) + 10f;
-            if (parent != null && parent.TryGetComponent<LayoutGroup>(out var layout) &&
-                layout is HorizontalOrVerticalLayoutGroup row && row.childControlHeight && row.childControlWidth)
-            {
-                // Let narrow action rows wrap the caption and report its height to the card.
-                var caption = AddVerticalLayout(go, 2, 0f);
-                caption.padding = new RectOffset(5, 5, 2, 2);
-                caption.childForceExpandHeight = true;
-                le.layoutPriority = caption.layoutPriority;
-                le.minWidth = Mathf.Min(labelWidth, fontSize * 4f + 10f);
-            }
-            else
-            {
-                StretchFull(txt.rectTransform, 2f);
-                le.minWidth = labelWidth;
-            }
+            var txt = CreateText("Label", go.transform, label, Mathf.Max(16, fontSize), TextPrimary, TextAnchor.MiddleCenter, FontStyle.Bold);
+            StretchFull(txt.rectTransform, 3f);
             return btn;
+        }
+
+        public static void UpdateToggleVisual(Button button, bool active)
+        {
+            if (button) ApplyButtonColors(button, active ? ButtonAccent : ButtonNormal);
+        }
+
+        private static void ApplyButtonColors(Button button, Color normal)
+        {
+            var colors = button.colors;
+            colors.normalColor = normal;
+            colors.highlightedColor = normal == ButtonNormal ? ButtonHover : Color.Lerp(normal, Color.white, 0.09f);
+            colors.selectedColor = Color.Lerp(normal, colors.highlightedColor, 0.65f);
+            colors.pressedColor = Color.Lerp(normal, Color.black, 0.5f);
+            colors.disabledColor = new Color(0.18f, 0.20f, 0.24f, 0.65f);
+            colors.fadeDuration = 0.055f;
+            button.colors = colors;
         }
 
         public static RectTransform CreateProgressBar(
@@ -348,11 +334,12 @@ namespace NeonDistrict.UI.Core
             le.minHeight = height;
             le.preferredHeight = height;
 
-            var fillGo = CreateUiNode("Fill", bg);
+            var fillGo = new GameObject("Fill", typeof(RectTransform), typeof(Image));
+            fillGo.transform.SetParent(bg, false);
             var fillRt = fillGo.GetComponent<RectTransform>();
             StretchFull(fillRt, 1f);
 
-            fillImage = fillGo.AddComponent<Image>();
+            fillImage = fillGo.GetComponent<Image>();
             fillImage.sprite = GetWhiteSprite();
             fillImage.type = Image.Type.Filled;
             fillImage.fillMethod = Image.FillMethod.Horizontal;
@@ -383,21 +370,24 @@ namespace NeonDistrict.UI.Core
             rowLayout.childForceExpandWidth = true;
             rowLayout.childForceExpandHeight = false;
 
-            var header = CreateUiNode("Header", row);
-            var hLayout = header.AddComponent<HorizontalLayoutGroup>();
+            var header = new GameObject("Header", typeof(RectTransform), typeof(HorizontalLayoutGroup));
+            header.transform.SetParent(row, false);
+            var hLayout = header.GetComponent<HorizontalLayoutGroup>();
             hLayout.childControlWidth = true;
             hLayout.childControlHeight = true;
             hLayout.childForceExpandWidth = true;
             hLayout.childForceExpandHeight = false;
 
             var title = CreateText("Title", header.transform, label, 16, TextPrimary, TextAnchor.MiddleLeft);
-            title.GetComponent<LayoutElement>().minHeight = 22f;
+            title.gameObject.AddComponent<LayoutElement>().minHeight = 22f;
 
             string formatted = valueFormatter != null ? valueFormatter(initialValue) : initialValue.ToString("F2");
             valueText = CreateText("Value", header.transform, formatted, 16, AccentCyan, TextAnchor.MiddleRight, FontStyle.Bold);
-            valueText.GetComponent<LayoutElement>().minHeight = 22f;
+            valueText.gameObject.AddComponent<LayoutElement>().minHeight = 22f;
 
-            var sliderGo = CreateUiNode("Slider", row);
+            var sliderGo = new GameObject("Slider", typeof(RectTransform), typeof(Image), typeof(Slider));
+            sliderGo.transform.SetParent(row, false);
+            sliderGo.GetComponent<Image>().color = Color.clear;
             var sliderLe = sliderGo.AddComponent<LayoutElement>();
             sliderLe.minHeight = 24f;
             sliderLe.preferredHeight = 24f;
@@ -408,7 +398,9 @@ namespace NeonDistrict.UI.Core
             bg.offsetMin = Vector2.zero;
             bg.offsetMax = Vector2.zero;
 
-            var fillAreaRt = CreateStretchContainer("FillArea", sliderGo.transform);
+            var fillArea = new GameObject("FillArea", typeof(RectTransform));
+            fillArea.transform.SetParent(sliderGo.transform, false);
+            var fillAreaRt = fillArea.GetComponent<RectTransform>();
             fillAreaRt.anchorMin = new Vector2(0f, 0.3f);
             fillAreaRt.anchorMax = new Vector2(1f, 0.7f);
             fillAreaRt.offsetMin = Vector2.zero;
@@ -417,12 +409,15 @@ namespace NeonDistrict.UI.Core
             var fill = CreatePanel("Fill", fillAreaRt, AccentCyan);
             StretchFull(fill);
 
-            var handleAreaRt = CreateStretchContainer("HandleSlideArea", sliderGo.transform);
+            var handleArea = new GameObject("HandleSlideArea", typeof(RectTransform));
+            handleArea.transform.SetParent(sliderGo.transform, false);
+            var handleAreaRt = handleArea.GetComponent<RectTransform>();
+            StretchFull(handleAreaRt);
 
             var handle = CreatePanel("Handle", handleAreaRt, TextPrimary, AccentCyan);
-            handle.sizeDelta = new Vector2(16f, 22f);
+            handle.sizeDelta = new Vector2(16f, 0f);
 
-            var slider = sliderGo.AddComponent<Slider>();
+            var slider = sliderGo.GetComponent<Slider>();
             slider.minValue = minValue;
             slider.maxValue = maxValue;
             slider.value = Mathf.Clamp(initialValue, minValue, maxValue);
@@ -462,10 +457,11 @@ namespace NeonDistrict.UI.Core
             var keyCap = CreatePanel("KeyCap", container, new Color(0.15f, 0.22f, 0.34f, 1f), AccentCyan);
             keyCap.sizeDelta = new Vector2(28f, 26f);
 
-            var rawGo = CreateUiNode("KeyIcon", keyCap);
+            var rawGo = new GameObject("KeyIcon", typeof(RectTransform), typeof(RawImage));
+            rawGo.transform.SetParent(keyCap, false);
             var rawRt = rawGo.GetComponent<RectTransform>();
             StretchFull(rawRt, 1f);
-            var raw = rawGo.AddComponent<RawImage>();
+            var raw = rawGo.GetComponent<RawImage>();
             raw.raycastTarget = false;
             rawGo.SetActive(false);
 
@@ -572,22 +568,33 @@ namespace NeonDistrict.UI.Core
             return width;
         }
 
-        public static RectTransform CreateScrollList(string name, Transform parent, int padding = 4, float spacing = 8f)
+        // HUD widgets use explicit RectTransform heights. Menus and terminal rows use LayoutElement.
+        public static VerticalLayoutGroup AddPanelLayout(GameObject target, int padding, float spacing)
         {
-            var viewport = CreatePanel(name + "Viewport", parent, Color.clear);
-            var size = viewport.gameObject.AddComponent<LayoutElement>();
-            size.minHeight = 80f;
-            size.flexibleHeight = 1f;
+            var layout = AddVerticalLayout(target, padding, spacing);
+            layout.childControlHeight = true;
+            return layout;
+        }
+
+        public static void AddPanelColumn(RectTransform column, float weight)
+        {
+            // Keep long, changing ledger lines from resizing the adjacent controls.
+            var size = column.gameObject.AddComponent<LayoutElement>();
+            size.preferredWidth = 0f;
+            size.flexibleWidth = weight;
+            AddPanelLayout(column.gameObject, 14, 10f);
+        }
+
+        public static RectTransform AddScrollContent(RectTransform viewport, int padding, float spacing)
+        {
             viewport.gameObject.AddComponent<RectMask2D>();
-            var content = CreateStretchContainer(name, viewport);
+            var content = CreateStretchContainer("Content", viewport);
             content.anchorMin = Vector2.up;
             content.pivot = new Vector2(0.5f, 1f);
-            AddVerticalLayout(content.gameObject, padding, spacing);
+            AddPanelLayout(content.gameObject, padding, spacing);
             content.gameObject.AddComponent<ContentSizeFitter>().verticalFit = ContentSizeFitter.FitMode.PreferredSize;
-
             var scroll = viewport.gameObject.AddComponent<ScrollRect>();
             scroll.horizontal = false;
-            scroll.vertical = true;
             scroll.viewport = viewport;
             scroll.content = content;
             scroll.movementType = ScrollRect.MovementType.Clamped;
@@ -601,7 +608,7 @@ namespace NeonDistrict.UI.Core
             layout.padding = new RectOffset(padding, padding, padding, padding);
             layout.spacing = spacing;
             layout.childControlWidth = true;
-            layout.childControlHeight = true;
+            layout.childControlHeight = false;
             layout.childForceExpandWidth = true;
             layout.childForceExpandHeight = false;
             return layout;

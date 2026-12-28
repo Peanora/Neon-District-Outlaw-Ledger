@@ -81,7 +81,6 @@ namespace NeonDistrict.UI.Screens
         private Text _transferAmountText;
         private Text _launderQuoteText;
         private Text _ledgerBodyText;
-        private ScrollRect _ledgerScroll;
         private Text _pageIndicatorText;
         private Text _statusText;
         private Button _depositBtn;
@@ -125,7 +124,6 @@ namespace NeonDistrict.UI.Screens
 
         public void Initialize(Transform parent, GameDomainSession session, UiStateMachineController uiController = null)
         {
-            if (_session != session) _channelReadyUnscaledTime.Clear();
             _session = session;
             _uiController = uiController;
 
@@ -147,14 +145,11 @@ namespace NeonDistrict.UI.Screens
         public void BindSession(GameDomainSession session)
         {
             _session = session;
-            _lastRequestSignature = _lastRequestKey = string.Empty;
-            LastOperationWasReplay = false;
             CurrentPage = 0;
             if (_built)
             {
                 RebuildChannelRows();
                 Refresh();
-                _ledgerScroll.verticalNormalizedPosition = 1f;
             }
         }
 
@@ -369,7 +364,6 @@ namespace NeonDistrict.UI.Screens
             {
                 CurrentPage--;
                 Refresh();
-                _ledgerScroll.verticalNormalizedPosition = 1f;
             }
         }
 
@@ -416,7 +410,7 @@ namespace NeonDistrict.UI.Screens
                 var row = _channelRows[i];
                 if (!_session.Catalog.TryGetLaunderChannel(row.ChannelId, out var ch)) continue;
                 bool selected = string.Equals(SelectedChannelId, ch.Id, StringComparison.Ordinal);
-                UpdateToggleVisual(row.SelectButton, selected);
+                ChineseUiStyleFactory.UpdateToggleVisual(row.SelectButton, selected);
 
                 bool unlocked = IsChannelFactionUnlocked(ch);
                 float cd = GetChannelCooldownRemaining(ch.Id);
@@ -528,7 +522,7 @@ namespace NeonDistrict.UI.Screens
             modal.anchorMax = new Vector2(0.95f, 0.95f);
             modal.offsetMin = Vector2.zero;
             modal.offsetMax = Vector2.zero;
-            ChineseUiStyleFactory.AddVerticalLayout(modal.gameObject, 20, 12f);
+            ChineseUiStyleFactory.AddPanelLayout(modal.gameObject, 20, 12f);
 
             var header = new GameObject("Header", typeof(RectTransform), typeof(HorizontalLayoutGroup));
             header.transform.SetParent(modal, false);
@@ -540,16 +534,16 @@ namespace NeonDistrict.UI.Screens
             hl.childForceExpandWidth = true;
 
             var title = ChineseUiStyleFactory.CreateText("Title", header.transform, "安全屋财务与洗钱终端  //  ATM 互转 · 黑钱折算 · 原子流水账本", 22, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft, FontStyle.Bold);
-            title.GetComponent<LayoutElement>().flexibleWidth = 1f;
+            title.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
 
-            var closeBtn = ChineseUiStyleFactory.CreateButton("Btn_CloseBank", header.transform, "返回实机 HUD (ESC)", () => _uiController?.TransitionTo(UiScreenState.GameplayHud), ChineseUiStyleFactory.ButtonNormal, 14, 36f);
+            var closeBtn = ChineseUiStyleFactory.CreateButton("Btn_CloseBank", header.transform, "返回游戏 (ESC)", () => _uiController?.TransitionTo(UiScreenState.GameplayHud), ChineseUiStyleFactory.ButtonNormal, 14, 36f);
             closeBtn.GetComponent<LayoutElement>().preferredWidth = 175f;
 
             _accountsText = ChineseUiStyleFactory.CreateText("Accounts", modal, string.Empty, 15, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft, FontStyle.Bold);
-            _accountsText.GetComponent<LayoutElement>().minHeight = 24f;
+            _accountsText.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
 
-            _alertTaxBannerText = ChineseUiStyleFactory.CreateText("AlertTaxBanner", modal, string.Empty, 13, ChineseUiStyleFactory.AccentEmerald, TextAnchor.MiddleLeft, FontStyle.Bold);
-            _alertTaxBannerText.GetComponent<LayoutElement>().minHeight = 22f;
+            _alertTaxBannerText = ChineseUiStyleFactory.CreateText("AlertTaxBanner", modal, string.Empty, 16, ChineseUiStyleFactory.AccentEmerald, TextAnchor.MiddleLeft, FontStyle.Bold);
+            _alertTaxBannerText.gameObject.AddComponent<LayoutElement>().minHeight = 22f;
 
             var body = new GameObject("Body", typeof(RectTransform), typeof(HorizontalLayoutGroup));
             body.transform.SetParent(modal, false);
@@ -558,21 +552,18 @@ namespace NeonDistrict.UI.Screens
             bl.spacing = 16f;
             bl.childControlWidth = true;
             bl.childControlHeight = true;
-            bl.childForceExpandWidth = true;
+            bl.childForceExpandWidth = false;
             bl.childForceExpandHeight = true;
 
             // Left: ATM + Launder Channels
             var leftCol = ChineseUiStyleFactory.CreatePanel("BankOperationsCol", body.transform, ChineseUiStyleFactory.PanelCardBg, ChineseUiStyleFactory.BorderSubtle);
-            var leftColSize = leftCol.gameObject.AddComponent<LayoutElement>();
-            leftColSize.preferredWidth = 0f;
-            leftColSize.flexibleWidth = 0.52f;
-            ChineseUiStyleFactory.AddVerticalLayout(leftCol.gameObject, 14, 10f);
+            ChineseUiStyleFactory.AddPanelColumn(leftCol, 0.52f);
 
             var atmTitle = ChineseUiStyleFactory.CreateText("AtmTitle", leftCol, "一、ATM 现金与银行余额互转", 16, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft, FontStyle.Bold);
-            atmTitle.GetComponent<LayoutElement>().minHeight = 22f;
+            atmTitle.gameObject.AddComponent<LayoutElement>().minHeight = 22f;
 
-            _transferAmountText = ChineseUiStyleFactory.CreateText("TransferAmount", leftCol, "当前互转金额：¥1,000", 14, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft);
-            _transferAmountText.GetComponent<LayoutElement>().minHeight = 20f;
+            _transferAmountText = ChineseUiStyleFactory.CreateText("TransferAmount", leftCol, "当前互转金额：¥1,000", 16, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft);
+            _transferAmountText.gameObject.AddComponent<LayoutElement>().minHeight = 20f;
 
             var atmPresetRow = new GameObject("AtmPresets", typeof(RectTransform), typeof(HorizontalLayoutGroup));
             atmPresetRow.transform.SetParent(leftCol, false);
@@ -598,9 +589,12 @@ namespace NeonDistrict.UI.Screens
             _withdrawBtn = ChineseUiStyleFactory.CreateButton("Btn_WithdrawBankToCash", atmActionRow.transform, "银行提取现金", () => WithdrawBankToCash(), ChineseUiStyleFactory.ButtonNormal, 14, 34f);
 
             var launderTitle = ChineseUiStyleFactory.CreateText("LaunderTitle", leftCol, "二、黑钱洗钱渠道与实时费率试算", 16, ChineseUiStyleFactory.AccentAmber, TextAnchor.MiddleLeft, FontStyle.Bold);
-            launderTitle.GetComponent<LayoutElement>().minHeight = 22f;
+            launderTitle.gameObject.AddComponent<LayoutElement>().minHeight = 22f;
 
-            _channelsRoot = ChineseUiStyleFactory.CreateScrollList("ChannelList", leftCol, 4, 6f);
+            var chList = new GameObject("ChannelList", typeof(RectTransform));
+            chList.transform.SetParent(leftCol, false);
+            ChineseUiStyleFactory.AddPanelLayout(chList, 0, 6f);
+            _channelsRoot = chList.transform;
 
             var launderPresets = new GameObject("LaunderPresets", typeof(RectTransform), typeof(HorizontalLayoutGroup));
             launderPresets.transform.SetParent(leftCol, false);
@@ -617,29 +611,24 @@ namespace NeonDistrict.UI.Screens
                 if (_session != null && _session.Ledger.Dirty > 0) SetLaunderAmount(_session.Ledger.Dirty);
             }, ChineseUiStyleFactory.ButtonNormal, 13, 30f);
 
-            _launderQuoteText = ChineseUiStyleFactory.CreateText("LaunderQuote", leftCol, string.Empty, 13, ChineseUiStyleFactory.TextPrimary, TextAnchor.UpperLeft);
-            _launderQuoteText.GetComponent<LayoutElement>().minHeight = 58f;
+            _launderQuoteText = ChineseUiStyleFactory.CreateText("LaunderQuote", leftCol, string.Empty, 16, ChineseUiStyleFactory.TextPrimary, TextAnchor.UpperLeft);
+            _launderQuoteText.gameObject.AddComponent<LayoutElement>().minHeight = 58f;
 
             _submitLaunderBtn = ChineseUiStyleFactory.CreateButton("Btn_SubmitLaunder", leftCol, "提交洗钱转换", () => SubmitLaunder(), ChineseUiStyleFactory.ButtonAccent, 15, 38f);
 
             // Right: Paginated Atomic Transaction Ledger
             var rightCol = ChineseUiStyleFactory.CreatePanel("LedgerHistoryCol", body.transform, ChineseUiStyleFactory.PanelCardBg, ChineseUiStyleFactory.BorderSubtle);
-            var rightColSize = rightCol.gameObject.AddComponent<LayoutElement>();
-            rightColSize.preferredWidth = 0f;
-            rightColSize.flexibleWidth = 0.48f;
-            ChineseUiStyleFactory.AddVerticalLayout(rightCol.gameObject, 14, 10f);
+            ChineseUiStyleFactory.AddPanelColumn(rightCol, 0.48f);
 
             var ledgerTitle = ChineseUiStyleFactory.CreateText("LedgerTitle", rightCol, "原子交易流水明细（最新优先）", 16, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft, FontStyle.Bold);
-            ledgerTitle.GetComponent<LayoutElement>().minHeight = 24f;
+            ledgerTitle.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
 
             var ledgerBox = ChineseUiStyleFactory.CreatePanel("LedgerBox", rightCol, new Color(0.05f, 0.08f, 0.14f, 0.94f), ChineseUiStyleFactory.BorderSubtle);
             ledgerBox.gameObject.AddComponent<LayoutElement>().flexibleHeight = 1f;
-            ChineseUiStyleFactory.AddVerticalLayout(ledgerBox.gameObject, 0, 0f);
-            var ledger = ChineseUiStyleFactory.CreateScrollList("Ledger", ledgerBox, 12);
+            ChineseUiStyleFactory.AddPanelLayout(ledgerBox.gameObject, 12, 6f);
 
-            _ledgerScroll = ledger.GetComponentInParent<ScrollRect>(true);
-            _ledgerBodyText = ChineseUiStyleFactory.CreateText("LedgerBody", ledger, "暂无交易流水记录。", 13, ChineseUiStyleFactory.TextPrimary, TextAnchor.UpperLeft);
-            _ledgerBodyText.GetComponent<LayoutElement>().flexibleHeight = 1f;
+            _ledgerBodyText = ChineseUiStyleFactory.CreateText("LedgerBody", ledgerBox, "暂无交易流水记录。", 16, ChineseUiStyleFactory.TextPrimary, TextAnchor.UpperLeft);
+            _ledgerBodyText.gameObject.AddComponent<LayoutElement>().flexibleHeight = 1f;
 
             var pagerRow = new GameObject("PagerRow", typeof(RectTransform), typeof(HorizontalLayoutGroup));
             pagerRow.transform.SetParent(rightCol, false);
@@ -651,11 +640,11 @@ namespace NeonDistrict.UI.Screens
             pr.childForceExpandWidth = true;
 
             _prevPageBtn = ChineseUiStyleFactory.CreateButton("Btn_LedgerPrev", pagerRow.transform, "上一页", PrevPage, ChineseUiStyleFactory.ButtonNormal, 14, 34f);
-            _pageIndicatorText = ChineseUiStyleFactory.CreateText("PageIndicator", pagerRow.transform, "第 1 / 1 页", 14, ChineseUiStyleFactory.TextSecondary, TextAnchor.MiddleCenter);
+            _pageIndicatorText = ChineseUiStyleFactory.CreateText("PageIndicator", pagerRow.transform, "第 1 / 1 页", 16, ChineseUiStyleFactory.TextSecondary, TextAnchor.MiddleCenter);
             _nextPageBtn = ChineseUiStyleFactory.CreateButton("Btn_LedgerNext", pagerRow.transform, "下一页", NextPage, ChineseUiStyleFactory.ButtonNormal, 14, 34f);
 
-            _statusText = ChineseUiStyleFactory.CreateText("BankStatus", modal, "通缉星级越高，洗钱通道附加手续费越高；所有流水均记入复式总账。", 14, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft);
-            _statusText.GetComponent<LayoutElement>().minHeight = 24f;
+            _statusText = ChineseUiStyleFactory.CreateText("BankStatus", modal, "通缉星级越高，洗钱通道附加手续费越高；所有流水均记入复式总账。", 16, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft);
+            _statusText.gameObject.AddComponent<LayoutElement>().minHeight = 24f;
         }
 
         private void RebuildChannelRows()
@@ -663,9 +652,7 @@ namespace NeonDistrict.UI.Screens
             if (_channelsRoot == null) return;
             for (int i = _channelsRoot.childCount - 1; i >= 0; i--)
             {
-                var oldRow = _channelsRoot.GetChild(i).gameObject;
-                oldRow.SetActive(false);
-                Destroy(oldRow);
+                Destroy(_channelsRoot.GetChild(i).gameObject);
             }
             _channelRows.Clear();
 
@@ -684,8 +671,8 @@ namespace NeonDistrict.UI.Screens
                 hl.childControlHeight = true;
                 hl.childForceExpandWidth = true;
 
-                var desc = ChineseUiStyleFactory.CreateText("Desc", card, channels[i].DisplayName, 12, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft);
-                desc.GetComponent<LayoutElement>().flexibleWidth = 1f;
+                var desc = ChineseUiStyleFactory.CreateText("Desc", card, channels[i].DisplayName, 16, ChineseUiStyleFactory.TextPrimary, TextAnchor.MiddleLeft);
+                desc.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
 
                 var btn = ChineseUiStyleFactory.CreateButton($"Btn_Channel_{cid}", card, "选择", () => SelectChannel(cid), ChineseUiStyleFactory.ButtonNormal, 13, 30f);
                 btn.GetComponent<LayoutElement>().preferredWidth = 72f;
@@ -720,13 +707,6 @@ namespace NeonDistrict.UI.Screens
             if (_statusText == null) return;
             _statusText.text = msg ?? string.Empty;
             _statusText.color = color;
-        }
-
-        private static void UpdateToggleVisual(Button btn, bool active)
-        {
-            if (btn == null) return;
-            var img = btn.GetComponent<Image>();
-            if (img != null) img.color = active ? ChineseUiStyleFactory.ButtonAccent : ChineseUiStyleFactory.ButtonNormal;
         }
 
         private static string FormatTxType(TransactionType type)

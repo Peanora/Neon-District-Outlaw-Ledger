@@ -96,6 +96,7 @@ namespace NeonDistrict.Core
 
         private readonly DeterministicReplayEngine _replayEngine = new DeterministicReplayEngine();
         private WeatherLightingState _weatherState = WeatherLightingState.CreateDefault(WeatherMode.ClearDusk);
+        private (string RunId, float? Seconds) _activeContractTimer;
 
         public ExternalConfigCatalog Catalog { get; private set; }
         public InitialEconomyConfig InitialEconomy { get; private set; }
@@ -341,7 +342,7 @@ namespace NeonDistrict.Core
             return _weatherState.Clone();
         }
 
-        public GameSaveSnapshot CaptureSnapshot(int slotIndex, string label = "")
+        public GameSaveSnapshot CaptureSnapshot(int slotIndex, string label = "", float? contractRemainingSeconds = null)
         {
             var playerState = new PlayerSaveState
             {
@@ -414,6 +415,11 @@ namespace NeonDistrict.Core
                 events.Add(CloneEvent(logEvents[i]));
             }
 
+            var active = Contracts.ActiveContract;
+            // Only a save without a live world clock needs the current session's last reading.
+            if (active != null && active.RunId == _activeContractTimer.RunId)
+                contractRemainingSeconds ??= _activeContractTimer.Seconds;
+
             return new GameSaveSnapshot
             {
                 SlotIndex = slotIndex,
@@ -424,7 +430,7 @@ namespace NeonDistrict.Core
                 Player = playerState,
                 Vehicles = vehicles,
                 Factions = factions,
-                ActiveContract = Contracts.HasActiveContract ? ToContractSaveState(Contracts.ActiveContract) : null,
+                ActiveContract = active != null ? ToContractSaveState(active, contractRemainingSeconds) : null,
                 ContractHistory = history,
                 Events = events,
                 CityAlert = CityAlert.GetState(),
@@ -433,12 +439,13 @@ namespace NeonDistrict.Core
             };
         }
 
-        public SaveSlotWriteResult SaveToSlot(int slotIndex, string label = "")
+        public SaveSlotWriteResult SaveToSlot(int slotIndex, string label = "", float? contractRemainingSeconds = null)
         {
-            GameSaveSnapshot snapshot = CaptureSnapshot(slotIndex, label);
+            GameSaveSnapshot snapshot = CaptureSnapshot(slotIndex, label, contractRemainingSeconds);
             SaveSlotWriteResult result = SaveStore.SaveSlot(slotIndex, snapshot);
             if (result.Ok)
             {
+                _activeContractTimer = (snapshot.ActiveContract?.RunId, snapshot.ActiveContract?.RemainingTimeSeconds);
                 ActiveSaveSlot = slotIndex;
                 LastLoadStatus = SaveLoadStatus.LoadedPrimary;
                 LastLoadMessage = "Saved slot " + slotIndex;
@@ -565,6 +572,12 @@ namespace NeonDistrict.Core
                 if (snapshot.Player.WantedLevel > 0)
                 {
                     Combat.AddWantedHeat(snapshot.Player.WantedLevel, "RestoreSnapshot");
+                    // Older saves without a timer use zero and keep the full cooldown.
+                    double remaining = snapshot.Player.WantedCooldownRemaining;
+                    if (remaining > 0 && remaining < Combat.WantedCooldownRemaining)
+                    {
+                        Combat.TickWantedCooldown(Combat.WantedCooldownRemaining - remaining);
+                    }
                 }
 
                 if (hasSavedWeapons)
@@ -594,6 +607,14 @@ namespace NeonDistrict.Core
 
             // Restore the exact saved event log so sequence numbers continue cleanly from N+1
             EventLog.LoadEvents(savedEvents);
+
+            var active = Contracts.ActiveContract;
+            _activeContractTimer = (active?.RunId, snapshot.ActiveContract?.RemainingTimeSeconds);
+            if (active != null && _activeContractTimer.Seconds == 0f)
+            {
+                Contracts.AbortOrFailContract(active.ContractId, "ContractTimeout",
+                    "contract_timeout_" + active.RunId, isAbort: false);
+            }
         }
 
         private AccountLedger RestoreLedgerFromEvents(
@@ -1246,12 +1267,13 @@ namespace NeonDistrict.Core
             };
         }
 
-        private static ContractSaveState ToContractSaveState(ActiveContractState state)
+        private static ContractSaveState ToContractSaveState(ActiveContractState state, float? remainingTimeSeconds = null)
         {
             return new ContractSaveState
             {
                 RunId = state.RunId,
                 ContractId = state.ContractId,
+                RemainingTimeSeconds = remainingTimeSeconds,
                 Stage = state.Stage,
                 GarageHeistStage = state.GarageHeistStage,
                 Approach = state.Approach,

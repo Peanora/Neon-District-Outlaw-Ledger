@@ -8,7 +8,6 @@ using NeonDistrict.Core.Config;
 using NeonDistrict.Core.Contracts;
 using NeonDistrict.Core.Models;
 using NeonDistrict.Core.Persistence;
-using NeonDistrict.Core.Vehicles;
 using NeonDistrict.Gameplay.AI;
 using NeonDistrict.Gameplay.Combat;
 using NeonDistrict.Gameplay.Contracts;
@@ -28,25 +27,8 @@ namespace NeonDistrict.UI.Core
         private static bool _sceneHookRegistered;
 
         private readonly HudSnapshot _hudSnapshot = new HudSnapshot();
-        private readonly HashSet<(Collider Vehicle, Collider Driver)> _ignoredDriverPairs =
-            new HashSet<(Collider, Collider)>();
-        private readonly List<Collider> _driverParts = new List<Collider>();
-        private readonly List<Collider> _vehicleParts = new List<Collider>();
-        private readonly Dictionary<Collider, PhysicsMaterial> _parkedMaterials =
-            new Dictionary<Collider, PhysicsMaterial>();
-        private PhysicsMaterial _drivingMaterial;
+        private GameplayOnboarding _onboarding = new GameplayOnboarding();
         private readonly List<InteractableTerminalTrigger> _worldTerminals = new List<InteractableTerminalTrigger>();
-        private struct SavedContractTimerSnapshot
-        {
-            public string RunId;
-            public string SnapshotSha256;
-            public float RemainingSeconds;
-        }
-
-        private readonly Dictionary<int, SavedContractTimerSnapshot> _savedContractTimerBySlot =
-            new Dictionary<int, SavedContractTimerSnapshot>();
-        private readonly Dictionary<int, SavedContractTimerSnapshot> _savedContractTimerBackupBySlot =
-            new Dictionary<int, SavedContractTimerSnapshot>();
         private GameObject _systemsRoot;
         private string _saveDirectory;
         private bool _initialized;
@@ -59,6 +41,9 @@ namespace NeonDistrict.UI.Core
         public static GameRuntimeCoordinator Instance { get; private set; }
 
         public bool IsInitialized => _initialized;
+        public CursorLockMode DesiredCursorLockMode => UiController != null
+            ? UiController.DesiredCursorLockMode : CursorLockMode.None;
+        public bool IsCursorLocked => DesiredCursorLockMode == CursorLockMode.Locked;
         public int PlayerDefeatRecoveryCount { get; private set; }
         public string SaveDirectory => _saveDirectory;
         public NeonDistrictBootstrap Bootstrap { get; private set; }
@@ -105,11 +90,6 @@ namespace NeonDistrict.UI.Core
                 _sceneHookRegistered = true;
             }
 
-            if (IsRunningAutomatedTests())
-            {
-                return;
-            }
-
             TryAutoCoordinateActiveScene();
         }
 
@@ -126,7 +106,7 @@ namespace NeonDistrict.UI.Core
         private static bool IsRunningAutomatedTests()
         {
 #if UNITY_EDITOR
-            if (Application.isBatchMode) return true;
+            // Existing test fixtures load their own isolated save slots after sceneLoaded.
             var args = Environment.GetCommandLineArgs();
             for (int i = 0; i < args.Length; i++)
             {
@@ -142,7 +122,7 @@ namespace NeonDistrict.UI.Core
         public static GameRuntimeCoordinator TryAutoCoordinateActiveScene()
         {
             var activeScene = SceneManager.GetActiveScene();
-            if (!string.Equals(activeScene.name, NeonDistrictBootstrap.TargetSceneName, StringComparison.OrdinalIgnoreCase))
+            if (activeScene.path != RealisticAssetPaths.SceneAssetPath)
             {
                 return null;
             }
@@ -155,7 +135,7 @@ namespace NeonDistrict.UI.Core
             UiScreenState initialScreenState = UiScreenState.MainMenu,
             bool equipDefaultWeapons = true)
         {
-            var existing = Instance != null ? Instance : FindFirstObjectByType<GameRuntimeCoordinator>();
+            var existing = FindFirstObjectByType<GameRuntimeCoordinator>();
             if (existing == null)
             {
                 var go = new GameObject("NeonDistrict_GameRuntimeCoordinator");
@@ -181,14 +161,11 @@ namespace NeonDistrict.UI.Core
             UiScreenState initialScreenState = UiScreenState.MainMenu,
             bool equipDefaultWeapons = true)
         {
-            if (Instance != null && Instance != this) return;
             Instance = this;
-            if (_initialized)
-            {
-                return;
-            }
+            if (_initialized) return;
 
-            Bootstrap = NeonDistrictBootstrap.TryBootstrapActiveScene();
+            TraceStage("初始化开始");
+            Bootstrap = NeonDistrictBootstrap.Instance ?? NeonDistrictBootstrap.TryBootstrapActiveScene();
             if (Bootstrap == null)
             {
                 var bGo = new GameObject("NeonDistrictBootstrap");
@@ -197,7 +174,7 @@ namespace NeonDistrict.UI.Core
             Bootstrap.InitializeIfNeeded();
 
             _saveDirectory = ResolveSaveDirectory(saveDirectory);
-            Directory.CreateDirectory(_saveDirectory);
+            // AtomicSaveSlotStore creates the directory on the first write.
 
             string catalogPath = Path.Combine(Application.streamingAssetsPath, "Config", "game_catalog.json");
             ConfigCatalog = ExternalConfigCatalog.LoadFromFile(catalogPath);
@@ -206,9 +183,10 @@ namespace NeonDistrict.UI.Core
             InitializeGameplaySystems();
             InitializeUiSystems(initialScreenState);
             WireCrossSystemEvents();
-            RefreshSaveSlotViews();
+            ApplySaveSlotViews(F9Panel.LastSummary);
             SyncHudSnapshot();
             _initialized = true;
+            TraceStage("初始化完成");
         }
 
         public void StartNewGame()
@@ -216,12 +194,15 @@ namespace NeonDistrict.UI.Core
             if (ConfigCatalog == null) return;
 
             ResetTransientWorldActors();
+            _onboarding = new GameplayOnboarding();
             Session = new GameDomainSession(ConfigCatalog, _saveDirectory, equipDefaultWeapons: true);
-            RebindAllSystemsToSession();
-            RefreshSaveSlotViews();
-            UiController.GameplayHud.SetOnboardingVisible(UiController.CurrentSettings.ShowOnboardingHints);
-            UiController?.TransitionTo(UiScreenState.GameplayHud, force: true);
-            SyncHudSnapshot();
+            RebindAllSystemsToSession(newSession: true);
+            ApplySaveSlotViews(F9Panel.LastSummary);
+            // The main menu can already have switched screens before this listener runs.
+            if (UiController && UiController.CurrentState != UiScreenState.GameplayHud)
+                UiController.TransitionTo(UiScreenState.GameplayHud);
+            else
+                SyncHudSnapshot();
         }
 
         public SaveSlotWriteResult SaveToSlot(int slotIndex, string label = null)
@@ -232,19 +213,19 @@ namespace NeonDistrict.UI.Core
             }
 
             string slotLabel = string.IsNullOrWhiteSpace(label) ? $"存档槽位 {slotIndex}" : label;
-            var res = Session.SaveToSlot(slotIndex, slotLabel);
-            if (res.Ok)
-            {
-                RecordSavedContractTimer(slotIndex, res);
-            }
-            RefreshSaveSlotViews();
-            F9Panel?.Refresh();
+            float? remaining = ContractOrchestrator != null && ContractOrchestrator.HasActiveWorldContract
+                ? ContractOrchestrator.RemainingTimeSeconds
+                : (float?)null;
+            TraceStage($"写入槽位 {slotIndex}");
+            var res = Session.SaveToSlot(slotIndex, slotLabel, remaining);
+            ApplySaveSlotViews(F9Panel?.Refresh());
 
             if (UiController != null && UiController.PauseMenu != null)
             {
                 UiController.PauseMenu.SetStatusMessage(
                     res.Ok ? $"已安全写入存档槽位 {slotIndex}（SHA-256 已校验）" : $"保存槽位 {slotIndex} 失败：{res.ErrorMessage}");
             }
+            TraceStage($"写入完成 {res.Ok}");
             return res;
         }
 
@@ -255,12 +236,13 @@ namespace NeonDistrict.UI.Core
                 return new SaveSlotLoadResult { Status = SaveLoadStatus.NotFound, SlotIndex = slotIndex };
             }
 
+            TraceStage($"读取槽位 {slotIndex}");
             var res = Session.LoadFromSlot(slotIndex);
             if (res.LoadedSuccessfully)
             {
-                float? restoredContractRemaining = ResolveSavedContractRemainingSeconds(slotIndex, res, Session.Contracts.ActiveContract);
                 ResetTransientWorldActors();
-                RebindAllSystemsToSession(restoredContractRemaining);
+                RebindAllSystemsToSession(newSession: false,
+                    restoredContractRemainingSeconds: res.Snapshot.ActiveContract?.RemainingTimeSeconds);
                 UiController?.TransitionTo(UiScreenState.GameplayHud, force: true);
                 string msg = res.Status == SaveLoadStatus.RolledBackToBackup
                     ? $"主档损坏已安全回退健康备份（槽位 {slotIndex}）"
@@ -277,9 +259,9 @@ namespace NeonDistrict.UI.Core
                 UiController?.PauseMenu?.SetStatusMessage(err);
             }
 
-            RefreshSaveSlotViews();
-            F9Panel?.Refresh();
-            SyncHudSnapshot();
+            ApplySaveSlotViews(F9Panel?.Refresh());
+            if (!res.LoadedSuccessfully) SyncHudSnapshot();
+            TraceStage($"读取完成 {res.Status}");
             return res;
         }
 
@@ -287,20 +269,26 @@ namespace NeonDistrict.UI.Core
         {
             if (Session == null) return;
             Session.SaveStore.DeleteSlot(slotIndex);
-            _savedContractTimerBySlot.Remove(slotIndex);
-            _savedContractTimerBackupBySlot.Remove(slotIndex);
-            RefreshSaveSlotViews();
-            F9Panel?.Refresh();
+            ApplySaveSlotViews(F9Panel?.Refresh());
         }
 
-        public void RefreshSaveSlotViews()
+        public void RefreshSaveSlotViews() => ApplySaveSlotViews(null);
+
+        private void ApplySaveSlotViews(DomainAuditSummary freshAudit)
         {
             if (Session == null || UiController == null) return;
 
+            // An audit already verified both files. Menu opens still inspect disk afresh.
             var summaries = new List<SaveSlotSummary>(3);
             for (int slot = 1; slot <= 3; slot++)
             {
-                var report = Session.SaveStore.InspectSlotHealth(slot);
+                SaveSlotHealthReport report = null;
+                if (freshAudit != null)
+                {
+                    foreach (var existing in freshAudit.SlotHealthReports)
+                        if (existing.SlotIndex == slot) { report = existing; break; }
+                }
+                report ??= Session.SaveStore.InspectSlotHealth(slot);
                 bool exists = report.PrimaryExists || report.BackupExists;
                 string ts = "空槽位";
                 string detail = "暂无存档记录";
@@ -346,18 +334,14 @@ namespace NeonDistrict.UI.Core
             SyncHudSnapshot();
         }
 
-        private Camera ResolveFollowCamera()
-        {
-            var rig = Bootstrap.PlayerRig;
-            return rig && rig.FollowCamera ? rig.FollowCamera : Camera.main;
-        }
-
         private void InitializeGameplaySystems()
         {
             _systemsRoot = new GameObject("NeonDistrict_CoordinatedSystems");
             _systemsRoot.transform.SetParent(transform, false);
 
-            Camera followCam = ResolveFollowCamera();
+            Camera followCam = Bootstrap.PlayerRig != null && Bootstrap.PlayerRig.FollowCamera != null
+                ? Bootstrap.PlayerRig.FollowCamera
+                : Camera.main;
 
             VehicleSpawner = _systemsRoot.AddComponent<VehicleWorldSpawner>();
             VehicleSpawner.Initialize(Session.Vehicles, ConfigCatalog, Bootstrap.Catalog, Bootstrap.AudioController);
@@ -444,7 +428,8 @@ namespace NeonDistrict.UI.Core
             UiController = UiStateMachineController.CreateOrAttach(
                 Bootstrap.FocusState,
                 Bootstrap.AudioController,
-                initialScreenState);
+                initialScreenState,
+                buildFallbackPanels: false);
 
             Transform canvasRoot = UiController.RootCanvas.transform;
 
@@ -472,8 +457,9 @@ namespace NeonDistrict.UI.Core
                 .AddComponent<F9AuditInspectorPanel>();
             F9Panel.Initialize(canvasRoot, Session, UiController);
 
-            // SyncHudSnapshot supplies the full frame, including radar and ledger data.
-            UiController.GameplayHud?.BindCombatFeedback(WeaponCombat, ResolveFollowCamera());
+            // This coordinator supplies the full snapshot. Only the radar needs a world
+            // reference; polling the session in HUD.Update would replay the previous hints.
+            UiController.GameplayHud?.BindRuntimeContext(null, Bootstrap.WorldResult);
             if (Session != null)
             {
                 UiController.SyncWeatherVisuals(Session.GetWeatherLightingState().Mode);
@@ -483,14 +469,12 @@ namespace NeonDistrict.UI.Core
         private void WireCrossSystemEvents()
         {
             InteractableTerminalTrigger.OnAnyTerminalOpened += HandleWorldTerminalOpened;
-            if (VehicleMount != null) VehicleMount.OnMountStateChanged += HandleMountStateChanged;
-            Bootstrap.FocusState.OnFocusModeChanged += HandleDrivingFocusChanged;
 
             if (UiController != null)
             {
                 if (UiController.MainMenu != null)
                 {
-                    UiController.NewGameRequested += StartNewGame;
+                    UiController.MainMenu.OnNewGameRequested += StartNewGame;
                     UiController.MainMenu.OnLoadSlotRequested += HandleLoadSlotRequested;
                     UiController.MainMenu.OnDeleteSlotRequested += DeleteSlot;
                 }
@@ -500,6 +484,7 @@ namespace NeonDistrict.UI.Core
                     UiController.PauseMenu.OnLoadSlotRequested += HandleLoadSlotRequested;
                 }
                 UiController.OnScreenStateChanged += HandleScreenStateChanged;
+                UiController.OnAuditOverlayToggled += HandleAuditOverlayToggled;
                 UiController.OnWeatherModeChanged += HandleWeatherModeChangedFromUi;
             }
 
@@ -515,6 +500,8 @@ namespace NeonDistrict.UI.Core
             {
                 WeaponCombat.OnPlayerDefeated += HandlePlayerDefeated;
                 WeaponCombat.OnPlayerRespawned += HandlePlayerRespawned;
+                WeaponCombat.ShotAccepted += HandleShotAccepted;
+                WeaponCombat.HitConfirmed += HandleHitConfirmed;
             }
 
             if (WantedDirector != null)
@@ -524,40 +511,33 @@ namespace NeonDistrict.UI.Core
 
             if (GaragePanel != null)
             {
-                GaragePanel.OnVehiclePurchased += HandleVehicleChanged;
-                GaragePanel.OnVehicleRepaired += HandleVehicleChanged;
-                GaragePanel.OnVehicleRedeemed += HandleVehicleChanged;
-                GaragePanel.OnVehicleUpgraded += HandleVehicleChanged;
+                GaragePanel.OnVehiclePurchased += _ => SyncVehiclesAndRefresh();
+                GaragePanel.OnVehicleRepaired += _ => SyncVehiclesAndRefresh();
+                GaragePanel.OnVehicleRedeemed += _ => SyncVehiclesAndRefresh();
+                GaragePanel.OnVehicleUpgraded += _ => SyncVehiclesAndRefresh();
                 GaragePanel.OnVehicleDeployed += HandleVehicleDeployedFromUi;
-                GaragePanel.OnVehicleParked += HandleVehicleParked;
+                GaragePanel.OnVehicleParked += _ => SyncVehiclesAndRefresh();
                 GaragePanel.OnSafehouseRestWeatherSwitched += HandleSafehouseRestWeatherSwitched;
             }
 
             if (ArmoryPanel != null)
             {
                 ArmoryPanel.OnWeaponEquipped += HandleWeaponEquippedFromUi;
-                ArmoryPanel.OnItemPurchased += HandleItemPurchased;
+                ArmoryPanel.OnItemPurchased += (_, __) => RefreshAllPanels();
             }
 
             if (BankPanel != null)
             {
-                BankPanel.OnTransferCompleted += HandleLedgerChanged;
-                BankPanel.OnLaunderCompleted += HandleLedgerChanged;
+                BankPanel.OnTransferCompleted += _ => RefreshAllPanels();
+                BankPanel.OnLaunderCompleted += _ => RefreshAllPanels();
             }
 
             if (ContractOrchestrator != null)
             {
-                ContractOrchestrator.OnContractWorldStageUpdated += HandleStageChanged;
-                ContractOrchestrator.OnContractWorldEnded += HandleContractEnded;
+                ContractOrchestrator.OnContractWorldStageUpdated += (_, __) => RefreshAllPanels();
+                ContractOrchestrator.OnContractWorldEnded += (_, __) => RefreshAllPanels();
             }
         }
-
-        private void HandleVehicleChanged(VehicleOperationResult result) => SyncVehiclesAndRefresh();
-        private void HandleVehicleParked(string id) => SyncVehiclesAndRefresh();
-        private void HandleItemPurchased(string id, long cost) => RefreshAllPanels();
-        private void HandleLedgerChanged(LedgerResult result) => RefreshAllPanels();
-        private void HandleStageChanged(ActiveContractState contract, string stage) => RefreshAllPanels();
-        private void HandleContractEnded(ActiveContractState contract, bool success) => RefreshAllPanels();
 
         private void HandleSaveSlotRequested(int slotIndex) => SaveToSlot(slotIndex);
         private void HandleLoadSlotRequested(int slotIndex) => LoadFromSlot(slotIndex);
@@ -638,7 +618,10 @@ namespace NeonDistrict.UI.Core
         {
             if (Session == null) return;
             WeatherMode mode = Session.GetWeatherLightingState().Mode;
-            if (WeatherController != null)
+            // Reapplying settled weather restarts GI and all three reflection probes.
+            if (WeatherController != null && (!WeatherController.ActiveSkyboxMaterial ||
+                RenderSettings.skybox != WeatherController.ActiveSkyboxMaterial ||
+                WeatherController.IsTransitioning || WeatherController.CurrentMode != mode))
             {
                 if (immediate)
                 {
@@ -652,16 +635,40 @@ namespace NeonDistrict.UI.Core
             UiController?.SyncWeatherVisuals(mode);
         }
 
+        private void HandleShotAccepted()
+        {
+            if (!UiController.IsGameplayInputEnabled || VehicleMount.IsMounted) return;
+            bool melee = WeaponCombat.LastFireResult.IsMeleeAttack;
+            if (!melee) _onboarding.RecordShot();
+            UiController.GameplayHud.ShowAttackFeedback(melee ? "攻击" : "开火", false);
+        }
+
+        private void HandleHitConfirmed()
+        {
+            if (UiController.IsGameplayInputEnabled && !VehicleMount.IsMounted)
+            {
+                UiController.GameplayHud.ShowAttackFeedback("命中", true);
+                TraceStage("命中");
+            }
+        }
+
         private void HandleScreenStateChanged(UiScreenState prev, UiScreenState next)
         {
+            TraceStage($"{prev} -> {next}");
+            if (next == UiScreenState.GameplayHud)
+            {
+                SyncHudSnapshot();
+                return;
+            }
             if (next == UiScreenState.PauseMenu || next == UiScreenState.MainMenu)
             {
                 RefreshSaveSlotViews();
             }
-            if (UiController != null && UiController.TryGetPanel(next, out var panel))
-            {
-                panel?.Refresh();
-            }
+        }
+
+        private void HandleAuditOverlayToggled(bool visible)
+        {
+            if (UiController.CurrentState == UiScreenState.GameplayHud) SyncHudSnapshot();
         }
 
         private void HandleWorldTerminalOpened(TerminalOpenRequest req)
@@ -758,9 +765,9 @@ namespace NeonDistrict.UI.Core
                         Session.Combat.ClearWanted("PlayerDefeatedRespawn");
                     }
 
-                    var rig = Bootstrap ? Bootstrap.PlayerRig : null;
-                    if (rig)
+                    if (Bootstrap?.PlayerRig != null)
                     {
+                        var rig = Bootstrap.PlayerRig;
                         if (rig.Controller != null) rig.Controller.enabled = false;
                         rig.transform.position = safehousePos;
                         rig.transform.rotation = Quaternion.Euler(0f, 180f, 0f);
@@ -801,74 +808,21 @@ namespace NeonDistrict.UI.Core
             return basePos;
         }
 
-        private void RecordSavedContractTimer(int slotIndex, SaveSlotWriteResult writeResult)
-        {
-            if (writeResult != null && writeResult.RotatedBackup)
-            {
-                if (_savedContractTimerBySlot.TryGetValue(slotIndex, out var previousPrimary))
-                {
-                    _savedContractTimerBackupBySlot[slotIndex] = previousPrimary;
-                }
-                else
-                {
-                    _savedContractTimerBackupBySlot.Remove(slotIndex);
-                }
-            }
-
-            if (Session != null && Session.Contracts.HasActiveContract && ContractOrchestrator != null && ContractOrchestrator.RemainingTimeSeconds > 0f)
-            {
-                string runId = Session.Contracts.ActiveContract.RunId ?? string.Empty;
-                float remaining = ContractOrchestrator.RemainingTimeSeconds;
-                _savedContractTimerBySlot[slotIndex] = new SavedContractTimerSnapshot
-                {
-                    RunId = runId,
-                    SnapshotSha256 = writeResult != null ? (writeResult.Sha256 ?? string.Empty) : string.Empty,
-                    RemainingSeconds = remaining
-                };
-            }
-            else
-            {
-                _savedContractTimerBySlot.Remove(slotIndex);
-            }
-        }
-
-        private float? ResolveSavedContractRemainingSeconds(int slotIndex, SaveSlotLoadResult loadResult, ActiveContractState activeContract)
-        {
-            if (activeContract == null || loadResult == null || !loadResult.LoadedSuccessfully) return null;
-
-            var timerTable = loadResult.Status == SaveLoadStatus.RolledBackToBackup
-                ? _savedContractTimerBackupBySlot
-                : _savedContractTimerBySlot;
-
-            if (!timerTable.TryGetValue(slotIndex, out var entry) || entry.RemainingSeconds <= 0f)
-            {
-                return null;
-            }
-
-            if (!string.IsNullOrEmpty(entry.RunId) &&
-                !string.Equals(entry.RunId, activeContract.RunId, StringComparison.Ordinal))
-            {
-                return null;
-            }
-
-            string loadedSha = loadResult.Envelope != null ? loadResult.Envelope.Sha256 : string.Empty;
-            if (!string.IsNullOrEmpty(entry.SnapshotSha256) &&
-                !string.IsNullOrEmpty(loadedSha) &&
-                !string.Equals(entry.SnapshotSha256, loadedSha, StringComparison.OrdinalIgnoreCase))
-            {
-                return null;
-            }
-
-            return entry.RemainingSeconds;
-        }
-
         private void HandleVehicleDeployedFromUi(string vehicleId)
         {
             if (VehicleSpawner == null) return;
             VehicleSpawner.SyncWithRegistry();
             if (VehicleSpawner.TryGetSpawnedVehicle(vehicleId, out var ctrl) && ctrl != null)
             {
-                ctrl.TeleportAndReset(new Vector3(4.0f, 0.06f, -26.0f), 0f);
+                // Keep the first car in sight and clear of the traffic lanes at x = ±4.
+                var point = new Vector3(4f, 0.06f, -26f);
+                var spawn = Bootstrap.WorldResult.PlayerSpawnPoint;
+                var pickup = spawn + new Vector3(1.5f, 0.01f, 5f);
+                if (Vector3.Distance(Bootstrap.PlayerRig.transform.position, spawn) < 2f &&
+                    !Physics.CheckBox(pickup + Vector3.up, new Vector3(1.3f, 0.9f, 2.5f),
+                        Quaternion.identity, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore))
+                    point = pickup;
+                ctrl.TeleportAndReset(point, 0f);
                 ctrl.SyncFromRegistry();
             }
             RefreshAllPanels();
@@ -897,11 +851,14 @@ namespace NeonDistrict.UI.Core
             ContractOrchestrator?.CleanupAllWorldContractObjects();
         }
 
-        private void RebindAllSystemsToSession(float? restoredContractRemainingSeconds = null)
+        private void RebindAllSystemsToSession(bool newSession, float? restoredContractRemainingSeconds = null)
         {
-            Camera followCam = ResolveFollowCamera();
+            Camera followCam = Bootstrap.PlayerRig != null && Bootstrap.PlayerRig.FollowCamera != null
+                ? Bootstrap.PlayerRig.FollowCamera
+                : Camera.main;
 
-            VehicleSpawner?.Initialize(Session.Vehicles, ConfigCatalog, Bootstrap.Catalog, Bootstrap.AudioController);
+            VehicleSpawner?.Initialize(Session.Vehicles, ConfigCatalog, Bootstrap.Catalog, Bootstrap.AudioController,
+                hideStaticShowroomPlaceholders: false);
             VehicleMount?.Initialize(
                 Bootstrap.PlayerRig,
                 Session.Vehicles,
@@ -947,12 +904,22 @@ namespace NeonDistrict.UI.Core
                 }
             }
 
-            TacticalPanel?.BindSession(Session);
-            GaragePanel?.BindSession(Session);
-            ArmoryPanel?.BindSession(Session);
-            BankPanel?.BindSession(Session);
-            F9Panel?.BindSession(Session);
-            UiController?.GameplayHud?.BindCombatFeedback(WeaponCombat, followCam);
+            // Loading restores the same session in place. Its catalog rows and callbacks remain valid.
+            if (newSession)
+            {
+                TacticalPanel?.BindSession(Session);
+                GaragePanel?.BindSession(Session);
+                ArmoryPanel?.BindSession(Session);
+                F9Panel?.BindSession(Session);
+            }
+            else
+            {
+                TacticalPanel?.Refresh();
+                GaragePanel?.Refresh();
+                ArmoryPanel?.Refresh();
+            }
+            if (newSession || BankPanel?.CurrentPage != 0) BankPanel?.BindSession(Session);
+            else BankPanel?.Refresh();
 
             SyncCityAlertToWorld(force: true);
             SyncWeatherFromSession(immediate: true);
@@ -960,116 +927,36 @@ namespace NeonDistrict.UI.Core
             OnSessionRebound?.Invoke(Session);
         }
 
-        private void HandleMountStateChanged(bool mounted, RealisticVehicleController vehicle)
+        private void OnApplicationFocus(bool focused)
         {
-            if (!this || !gameObject.scene.isLoaded) return;
-            RestoreDriverCollisions();
-            var rig = Bootstrap ? Bootstrap.PlayerRig : null;
-            if (!rig || !rig.gameObject.scene.isLoaded || !VehicleMount || !VehicleMount.gameObject.scene.isLoaded) return;
-            if (mounted && vehicle)
-            {
-                // The motor models braking and lateral grip. Avoid additional static friction
-                // across the flat chassis contact patch when pulling away from rest.
-                if (vehicle.TryGetComponent<BoxCollider>(out var hull))
-                {
-                    _drivingMaterial = hull.sharedMaterial
-                        ? Instantiate(hull.sharedMaterial)
-                        : new PhysicsMaterial("DrivingHull");
-                    _drivingMaterial.staticFriction = 0f;
-                    _drivingMaterial.dynamicFriction = 0f;
-                    _drivingMaterial.frictionCombine = PhysicsMaterialCombine.Minimum;
-                }
-                ApplyDrivingFocus(vehicle, Bootstrap.FocusState && Bootstrap.FocusState.IsGameplayInputEnabled);
-            }
-            if (_initialized && UiController != null && UiController.CurrentState == UiScreenState.GameplayHud)
-                SyncHudSnapshot();
+            if (!focused && VehicleMount != null && VehicleMount.CurrentVehicle != null)
+                VehicleMount.CurrentVehicle.ClearInputs();
         }
 
-        private void SyncDriverCollisions(RealisticVehicleController vehicle)
+        [System.Diagnostics.Conditional("UNITY_EDITOR")]
+        private void TraceStage(string stage)
         {
-            var rig = Bootstrap ? Bootstrap.PlayerRig : null;
-            if (!rig || !vehicle || !gameObject.scene.isLoaded || !rig.gameObject.scene.isLoaded ||
-                !vehicle.gameObject.scene.isLoaded) return;
-            if (rig.Controller && rig.Controller.enabled) rig.Controller.enabled = false;
-
-            // Equipment may activate after mounting. Re-enabling a collider can reset its ignored pairs.
-            rig.GetComponentsInChildren(false, _driverParts);
-            vehicle.GetComponentsInChildren(false, _vehicleParts);
-            foreach (var hull in _vehicleParts)
-            {
-                if (!hull || !hull.enabled) continue;
-                // A compound body can acquire new ground contacts when a child is enabled.
-                if (_drivingMaterial && !hull.isTrigger && hull.attachedRigidbody &&
-                    hull.attachedRigidbody.gameObject == vehicle.gameObject && !_parkedMaterials.ContainsKey(hull))
-                {
-                    _parkedMaterials.Add(hull, hull.sharedMaterial);
-                    hull.sharedMaterial = _drivingMaterial;
-                }
-                foreach (var part in _driverParts)
-                {
-                    if (!part || !part.enabled || part == hull || Physics.GetIgnoreCollision(hull, part)) continue;
-                    Physics.IgnoreCollision(hull, part);
-                    _ignoredDriverPairs.Add((hull, part));
-                }
-            }
-            _driverParts.Clear();
-            _vehicleParts.Clear();
-        }
-
-        private void RestoreDriverCollisions()
-        {
-            foreach (var pair in _parkedMaterials)
-                if (pair.Key && pair.Key.sharedMaterial == _drivingMaterial)
-                    pair.Key.sharedMaterial = pair.Value;
-            _parkedMaterials.Clear();
-            if (_drivingMaterial) Destroy(_drivingMaterial);
-            _drivingMaterial = null;
-            foreach (var pair in _ignoredDriverPairs)
-                if (pair.Vehicle && pair.Driver && pair.Vehicle.gameObject.scene.isLoaded &&
-                    pair.Driver.gameObject.scene.isLoaded && pair.Vehicle.enabled && pair.Driver.enabled &&
-                    pair.Vehicle.gameObject.activeInHierarchy &&
-                    pair.Driver.gameObject.activeInHierarchy)
-                    Physics.IgnoreCollision(pair.Vehicle, pair.Driver, false);
-            _ignoredDriverPairs.Clear();
-        }
-
-        private void HandleDrivingFocusChanged(bool gameplay)
-        {
-            if (!this || !gameObject.scene.isLoaded || !Bootstrap || !Bootstrap.PlayerRig ||
-                !VehicleMount || !VehicleMount.IsMounted) return;
-            ApplyDrivingFocus(VehicleMount.CurrentVehicle, gameplay);
-        }
-
-        private void ApplyDrivingFocus(RealisticVehicleController vehicle, bool gameplay)
-        {
-            if (!vehicle || !vehicle.gameObject.scene.isLoaded) return;
-            // A paused screen can stop physics before the next vehicle Update clears its latches.
-            if (!gameplay) vehicle.ClearInputs();
-            SyncDriverCollisions(vehicle);
-            if (gameplay && vehicle.TryGetComponent<Rigidbody>(out var body) && !body.isKinematic)
-                body.WakeUp();
-        }
-
-        private void LateUpdate()
-        {
-            // VehicleMount handles physics ticks. Cover equipment changes between ticks, including pause.
-            if (VehicleMount && VehicleMount.IsMounted)
-                SyncDriverCollisions(VehicleMount.CurrentVehicle);
+            Debug.Log($"[续玩] {stage} 帧={Time.frameCount} 实时={Time.realtimeSinceStartupAsDouble:F3}s " +
+                $"时间倍率={Time.timeScale} 输入={UiController?.IsGameplayInputEnabled} " +
+                $"归属={VehicleMount?.ActiveInputOwner} 车速={VehicleMount?.CurrentVehicle?.DisplaySpeedKph:F1}");
         }
 
         private void Update()
         {
             if (!_initialized || Session == null || UiController == null) return;
             SyncCityAlertToWorld(force: false);
-            if (UiController.CurrentState == UiScreenState.GameplayHud)
-            {
-                SyncHudSnapshot();
-            }
         }
 
-        private void SyncHudSnapshot()
+        // Input owners resolve focus, interaction and combat in Update before the HUD reads them.
+        private void LateUpdate()
         {
-            if (!this || !gameObject.scene.isLoaded || UiController == null || UiController.GameplayHud == null || Session == null) return;
+            if (_initialized && UiController && UiController.CurrentState == UiScreenState.GameplayHud)
+                SyncHudSnapshot(observeInput: true);
+        }
+
+        private void SyncHudSnapshot(bool observeInput = false)
+        {
+            if (UiController == null || UiController.GameplayHud == null || Session == null) return;
 
             var combat = Session.Combat;
             var ledger = Session.Ledger;
@@ -1142,25 +1029,23 @@ namespace NeonDistrict.UI.Core
                 _hudSnapshot.WeatherDisplayName = FormatWeatherMode(weatherState.Mode);
             }
 
-            var vehicle = VehicleMount && VehicleMount.IsMounted ? VehicleMount.CurrentVehicle : null;
-            bool isDriving = vehicle && vehicle.gameObject.scene.isLoaded;
+            bool isDriving = VehicleMount != null && VehicleMount.IsMounted;
+            if (isDriving != _hudSnapshot.IsDriving) TraceStage(isDriving ? "上车" : "下车");
             _hudSnapshot.IsDriving = isDriving;
+            var dash = isDriving ? VehicleMount.CurrentDashboard : default;
+            _hudSnapshot.SpeedKmh = dash.SpeedKmh;
             if (isDriving)
             {
-                var dash = VehicleMount.CurrentDashboard;
                 _hudSnapshot.VehicleName = dash.DisplayName;
-                _hudSnapshot.SpeedKmh = dash.SpeedKmh;
                 _hudSnapshot.NitroNormalized = dash.NitroNormalized;
                 _hudSnapshot.VehicleDurabilityNormalized = dash.DurabilityNormalized;
                 _hudSnapshot.VehicleStatusLabel = GarageImpoundPanel.FormatState(dash.State);
             }
 
-            var rig = Bootstrap ? Bootstrap.PlayerRig : null;
-            var tracked = isDriving ? vehicle.transform : (rig && rig.gameObject.scene.isLoaded ? rig.transform : null);
-            if (tracked != null)
+            if (Bootstrap != null && Bootstrap.PlayerRig != null)
             {
-                _hudSnapshot.PlayerWorldPosition = tracked.position;
-                _hudSnapshot.PlayerYawDegrees = tracked.eulerAngles.y;
+                _hudSnapshot.PlayerWorldPosition = Bootstrap.PlayerRig.transform.position;
+                _hudSnapshot.PlayerYawDegrees = Bootstrap.PlayerRig.FollowCamera.transform.eulerAngles.y;
             }
 
             _hudSnapshot.WaypointWorldPosition = ContractOrchestrator != null && ContractOrchestrator.CurrentObjective != null
@@ -1168,16 +1053,35 @@ namespace NeonDistrict.UI.Core
                 : (Vector3?)null;
 
             BuildRadarBlips(_hudSnapshot.Blips);
-            ResolveContextPrompt(isDriving, out _hudSnapshot.ContextPromptKey, out _hudSnapshot.ContextPromptAction);
+            _hudSnapshot.ContextPromptKey = _hudSnapshot.ContextPromptAction = string.Empty;
+            var hints = GameplayHintState.Compose(isDriving, false, false, dash.SpeedKmh, null, null);
+            var player = Bootstrap.PlayerRig;
+            // Show the current controls on entry even while the closing click is consumed.
+            bool gameplayVisible = UiController.CurrentState == UiScreenState.GameplayHud && !UiController.IsAuditOverlayVisible;
+            if (gameplayVisible && combat.IsAlive && player && (isDriving || player.isActiveAndEnabled))
+            {
+                bool inputEnabled = observeInput && UiController.IsGameplayInputEnabled;
+                bool canEnter = ResolveContextPrompt(isDriving, out _hudSnapshot.ContextPromptKey, out _hudSnapshot.ContextPromptAction);
+                if (isDriving)
+                    hints = _onboarding.Driving(dash.SpeedKmh, dash.NitroCurrent > 0.5f, inputEnabled);
+                else
+                {
+                    string guide = _onboarding.NeedsVehicleGuide && string.IsNullOrEmpty(_hudSnapshot.ContextPromptAction)
+                        ? GetVehicleGuide() : string.Empty;
+                    bool armed = WeaponCombat && WeaponCombat.isActiveAndEnabled && activeWpn != null;
+                    hints = _onboarding.OnFoot(player, inputEnabled, canEnter, guide, armed ? activeWpn : null,
+                        inputEnabled && armed && !activeWpn.IsMelee && WeaponCombat.IsAiming, _hudSnapshot.IsReloading);
+                }
+            }
 
-            UiController.GameplayHud.ApplySnapshot(_hudSnapshot);
+            UiController.GameplayHud.ApplySnapshot(_hudSnapshot, hints);
         }
 
         private void BuildRadarBlips(List<RadarBlipData> blips)
         {
             blips.Clear();
 
-            if (Bootstrap && Bootstrap.WorldResult?.DistrictAnchors != null)
+            if (Bootstrap?.WorldResult?.DistrictAnchors != null)
             {
                 foreach (var kv in Bootstrap.WorldResult.DistrictAnchors)
                 {
@@ -1221,70 +1125,86 @@ namespace NeonDistrict.UI.Core
             }
         }
 
-        private void ResolveContextPrompt(bool isDriving, out string key, out string action)
+        private bool ResolveContextPrompt(bool isDriving, out string key, out string action)
         {
-            key = string.Empty;
+            key = "E";
             action = string.Empty;
-
-            if ((UiController && !UiController.IsGameplayInputEnabled) ||
-                (Bootstrap && Bootstrap.FocusState && !Bootstrap.FocusState.IsGameplayInputEnabled)) return;
 
             if (isDriving)
             {
-                key = "E";
                 action = "下车";
-                return;
+                return false;
             }
 
-            if (VehicleMount != null && VehicleMount.TryGetMountCandidate(out var candidate))
+            var position = Bootstrap.PlayerRig.transform.position;
+            var target = ContractOrchestrator.HeistTargetVehicle;
+            if (ContractOrchestrator.IsGarageHeistActive && target && target.isActiveAndEnabled &&
+                !target.IsPlayerControlled && target.CanBeDriven && Vector3.Distance(position, target.transform.position) <= 5.2f)
             {
-                key = "E";
-                string name = candidate.IsTraffic ? "街头车辆" : candidate.Root.GetComponent<RealisticVehicleController>().DisplayName;
-                action = $"驾驶 {name}";
-                return;
+                action = $"驾驶 {target.DisplayName}";
+                return true;
             }
-
-            if (ContractOrchestrator != null &&
-                ContractOrchestrator.IsGarageHeistActive &&
-                ContractOrchestrator.HeistTargetVehicle != null &&
-                !ContractOrchestrator.HeistTargetVehicle.IsPlayerControlled &&
-                ContractOrchestrator.HeistTargetVehicle.CanBeDriven &&
-                Bootstrap && Bootstrap.PlayerRig &&
-                Vector3.Distance(Bootstrap.PlayerRig.transform.position, ContractOrchestrator.HeistTargetVehicle.transform.position) <= 5.2f)
+            if (ContractOrchestrator.CurrentObjective != null)
             {
-                key = "E";
-                action = $"驾驶 {ContractOrchestrator.HeistTargetVehicle.DisplayName}";
-                return;
-            }
-
-            if (ContractOrchestrator != null && ContractOrchestrator.CurrentObjective != null && Bootstrap && Bootstrap.PlayerRig)
-            {
-                bool isGarageHeistVehicleOnlyStage = ContractOrchestrator.IsGarageHeistActive &&
-                    (ContractOrchestrator.CurrentStage == ContractStage.Escape ||
-                     ContractOrchestrator.CurrentStage == ContractStage.Settlement);
-                if (!isGarageHeistVehicleOnlyStage)
+                float dist = Vector3.Distance(position, ContractOrchestrator.CurrentObjective.WorldPosition);
+                if (dist <= ContractOrchestrator.CurrentObjective.InteractRadius)
                 {
-                    float dist = Vector3.Distance(Bootstrap.PlayerRig.transform.position, ContractOrchestrator.CurrentObjective.WorldPosition);
-                    if (dist <= ContractOrchestrator.CurrentObjective.InteractRadius)
-                    {
-                        key = ContractOrchestrator.CurrentStage == ContractStage.Preparation ? "E / F" : "E";
-                        action = ContractOrchestrator.CurrentObjective.LabelZh;
-                        return;
-                    }
+                    key = ContractOrchestrator.CurrentStage == ContractStage.Preparation ? "E / F" : "E";
+                    action = ContractOrchestrator.CurrentObjective.LabelZh;
+                    return false;
                 }
             }
 
-            for (int i = 0; i < _worldTerminals.Count; i++)
+            float closest = float.PositiveInfinity;
+            foreach (var t in _worldTerminals)
             {
-                var t = _worldTerminals[i];
-                if (t != null && t.IsPlayerInRange)
-                {
-                    key = "E";
-                    action = $"打开{t.DisplayNameZh}";
-                    return;
-                }
+                if (!t || !t.isActiveAndEnabled || !t.IsPlayerInRange) continue;
+                float distance = (position - t.transform.position).sqrMagnitude;
+                if (distance >= closest) continue;
+                closest = distance;
+                action = $"打开{t.DisplayNameZh}";
             }
+            if (action.Length != 0) return false;
+            if (VehicleMount.TryGetEntryTarget(out var vehicle))
+            {
+                action = $"驾驶 {vehicle.DisplayName}";
+                return true;
+            }
+            key = string.Empty;
+            return false;
+        }
 
+        private string GetVehicleGuide()
+        {
+            var player = Bootstrap.PlayerRig;
+            RealisticVehicleController nearest = null;
+            string garage = "G 车库 · 购车后选定出库驾驶";
+            float distance = float.PositiveInfinity;
+            foreach (var vehicle in VehicleSpawner.GetAllSpawnedVehicles())
+            {
+                if (!vehicle || !vehicle.isActiveAndEnabled || vehicle.IsPlayerControlled) continue;
+                if (!vehicle.CanBeDriven)
+                {
+                    garage = $"G 车库 · {GarageImpoundPanel.FormatState(vehicle.CurrentState)}";
+                    continue;
+                }
+                if (vehicle.CurrentState == VehicleState.GarageParked)
+                {
+                    garage = "G 车库 · 选择车辆并出库驾驶";
+                    continue;
+                }
+                float d = Vector3.Distance(player.transform.position, vehicle.transform.position);
+                if (d > distance) continue;
+                distance = d;
+                nearest = vehicle;
+            }
+            if (nearest == null) return garage;
+
+            Vector3 offset = player.FollowCamera.transform.InverseTransformDirection(
+                nearest.transform.position - player.transform.position);
+            string direction = Mathf.Abs(offset.x) > Mathf.Abs(offset.z)
+                ? (offset.x > 0 ? "右侧" : "左侧") : (offset.z > 0 ? "前方" : "后方");
+            return $"靠近{direction} {distance:F0} 米的{nearest.DisplayName}";
         }
 
         private static UiScreenState MapTerminalToScreen(TerminalKind kind)
@@ -1358,19 +1278,13 @@ namespace NeonDistrict.UI.Core
 
         private void OnDestroy()
         {
-            RestoreDriverCollisions();
-            if (UiController != null && UiController.GameplayHud != null)
-                UiController.GameplayHud.BindCombatFeedback(null, null);
             InteractableTerminalTrigger.OnAnyTerminalOpened -= HandleWorldTerminalOpened;
-            if (VehicleMount != null) VehicleMount.OnMountStateChanged -= HandleMountStateChanged;
-            if (Bootstrap && Bootstrap.FocusState)
-                Bootstrap.FocusState.OnFocusModeChanged -= HandleDrivingFocusChanged;
 
             if (UiController != null)
             {
                 if (UiController.MainMenu != null)
                 {
-                    UiController.NewGameRequested -= StartNewGame;
+                    UiController.MainMenu.OnNewGameRequested -= StartNewGame;
                     UiController.MainMenu.OnLoadSlotRequested -= HandleLoadSlotRequested;
                     UiController.MainMenu.OnDeleteSlotRequested -= DeleteSlot;
                 }
@@ -1380,6 +1294,7 @@ namespace NeonDistrict.UI.Core
                     UiController.PauseMenu.OnLoadSlotRequested -= HandleLoadSlotRequested;
                 }
                 UiController.OnScreenStateChanged -= HandleScreenStateChanged;
+                UiController.OnAuditOverlayToggled -= HandleAuditOverlayToggled;
                 UiController.OnWeatherModeChanged -= HandleWeatherModeChangedFromUi;
             }
 
@@ -1395,6 +1310,8 @@ namespace NeonDistrict.UI.Core
             {
                 WeaponCombat.OnPlayerDefeated -= HandlePlayerDefeated;
                 WeaponCombat.OnPlayerRespawned -= HandlePlayerRespawned;
+                WeaponCombat.ShotAccepted -= HandleShotAccepted;
+                WeaponCombat.HitConfirmed -= HandleHitConfirmed;
             }
 
             if (WantedDirector != null)
@@ -1404,31 +1321,7 @@ namespace NeonDistrict.UI.Core
 
             if (GaragePanel != null)
             {
-                GaragePanel.OnVehiclePurchased -= HandleVehicleChanged;
-                GaragePanel.OnVehicleRepaired -= HandleVehicleChanged;
-                GaragePanel.OnVehicleRedeemed -= HandleVehicleChanged;
-                GaragePanel.OnVehicleUpgraded -= HandleVehicleChanged;
-                GaragePanel.OnVehicleDeployed -= HandleVehicleDeployedFromUi;
-                GaragePanel.OnVehicleParked -= HandleVehicleParked;
                 GaragePanel.OnSafehouseRestWeatherSwitched -= HandleSafehouseRestWeatherSwitched;
-            }
-
-            if (ArmoryPanel != null)
-            {
-                ArmoryPanel.OnWeaponEquipped -= HandleWeaponEquippedFromUi;
-                ArmoryPanel.OnItemPurchased -= HandleItemPurchased;
-            }
-
-            if (BankPanel != null)
-            {
-                BankPanel.OnTransferCompleted -= HandleLedgerChanged;
-                BankPanel.OnLaunderCompleted -= HandleLedgerChanged;
-            }
-
-            if (ContractOrchestrator != null)
-            {
-                ContractOrchestrator.OnContractWorldStageUpdated -= HandleStageChanged;
-                ContractOrchestrator.OnContractWorldEnded -= HandleContractEnded;
             }
 
             if (Instance == this)

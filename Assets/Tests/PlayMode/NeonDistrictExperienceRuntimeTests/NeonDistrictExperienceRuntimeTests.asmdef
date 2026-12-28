@@ -1,5 +1,5 @@
 {
-  "name": "NeonDistrictV22Tests",
+  "name": "NeonDistrictExperienceRuntimeTests",
   "references": [
     "NeonDistrict.Core",
     "NeonDistrict.World",
@@ -8,9 +8,6 @@
     "Unity.InputSystem",
     "UnityEngine.UI"
   ],
-  "includePlatforms": [],
   "autoReferenced": false,
-  "optionalUnityReferences": [
-    "TestAssemblies"
-  ]
+  "optionalUnityReferences": ["TestAssemblies"]
 }

@@ -584,21 +584,27 @@ namespace NeonDistrict.Gameplay.Wanted
         {
             if (model == null || unit == null || _assetCatalog == null) return;
 
-            var animator = HumanoidRuntimeAnimationDriver.ConfigureModel(model, _assetCatalog);
             AnimationClip idleClip = _assetCatalog.idleClip ?? _assetCatalog.rifleAimIdleClip;
             AnimationClip moveClip = _assetCatalog.runClip ?? _assetCatalog.walkClip ?? idleClip;
             AnimationClip aimClip = _assetCatalog.rifleAimIdleClip ?? idleClip;
             AnimationClip fireClip = _assetCatalog.rifleFireClip ?? aimClip;
             if (idleClip == null && moveClip == null && aimClip == null) return;
 
+            var animator = model.GetComponentInChildren<Animator>() ?? model.AddComponent<Animator>();
+            animator.applyRootMotion = false;
+            if (animator.avatar == null && _assetCatalog.locomotionAvatar != null)
+            {
+                animator.avatar = _assetCatalog.locomotionAvatar;
+            }
+
             var graph = PlayableGraph.Create($"SwatAnimGraph_{unit.UnitId}");
-            graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+            graph.SetTimeUpdateMode(DirectorUpdateMode.GameTime);
             var mixer = AnimationMixerPlayable.Create(graph, 4);
 
             AnimationClip[] clips = { idleClip, moveClip, aimClip, fireClip };
             for (int i = 0; i < clips.Length; i++)
             {
-                if (!HumanoidRuntimeAnimationDriver.Usable(clips[i])) continue;
+                if (clips[i] == null) continue;
                 var clipPlayable = AnimationClipPlayable.Create(graph, clips[i]);
                 clipPlayable.SetApplyFootIK(true);
                 graph.Connect(clipPlayable, 0, mixer, i);
@@ -767,8 +773,6 @@ namespace NeonDistrict.Gameplay.Wanted
                 {
                     swat.FireCooldown = swatFireInterval;
                     swat.FireAnimTimer = 0.35f;
-                    if (swat.HasActiveAnimation && swat.AnimMixer.GetInput(3).IsValid())
-                        swat.AnimMixer.GetInput(3).SetTime(0);
                     swat.ShotsFired++;
                     TotalPoliceShotsFired++;
 
@@ -815,7 +819,6 @@ namespace NeonDistrict.Gameplay.Wanted
                 float target = slot == activeSlot ? 1f : 0f;
                 swat.AnimMixer.SetInputWeight(slot, Mathf.MoveTowards(current, target, blendStep));
             }
-            HumanoidRuntimeAnimationDriver.Advance(swat.AnimGraph, swat.AnimMixer, dt, 3);
         }
 
         private Vector3 ResolveObstacleSteerDirection(

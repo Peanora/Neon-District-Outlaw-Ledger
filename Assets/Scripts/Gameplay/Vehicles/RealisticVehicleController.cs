@@ -58,9 +58,13 @@ namespace NeonDistrict.Gameplay.Vehicles
         private Light _sirenBlueLight;
         private float _sirenTimer;
 
-        // Hold the latest input sample across physics ticks between input updates.
+        // Input latches (sampled in Update, consumed in FixedUpdate per G3D-13)
         private float _throttleInput;
         private float _steerInput;
+        private float _driveDemand;
+        private float _steering;
+        private float _brakePressure;
+        private VehiclePresentation _presentation;
         private bool _handbrakeHeld;
         private bool _nitroHeld;
 
@@ -81,13 +85,12 @@ namespace NeonDistrict.Gameplay.Vehicles
         private int _maxDurability = 100;
         private VehicleState _currentState = VehicleState.GarageParked;
         private bool _isPlayerControlled;
-        private float _parkedSleepThreshold;
-        private RuntimeFocusState _driverFocus;
         private float _impactCooldown;
         private float _driftAudioCooldown;
         private float _nitroAudioCooldown;
         private float _lastForwardSpeed;
 
+        internal event Action ControlReleased;
         public event Action<RealisticVehicleController, VehicleState> OnVehicleDisabled;
         public event Action<RealisticVehicleController, int, int> OnDurabilityChanged;
 
@@ -111,8 +114,18 @@ namespace NeonDistrict.Gameplay.Vehicles
         public bool IsPlayerControlled => _isPlayerControlled;
         public bool IsDrifting { get; private set; }
         public bool IsNitroActive { get; private set; }
-        public float CurrentSpeedMps => _rb != null ? new Vector3(_rb.linearVelocity.x, 0f, _rb.linearVelocity.z).magnitude : 0f;
-        public float CurrentSpeedKmh => CurrentSpeedMps * 3.6f;
+        public float CurrentSpeedMps
+        {
+            get
+            {
+                var body = _rb ? _rb : GetComponent<Rigidbody>();
+                if (!body) return 0f;
+                Vector3 velocity = SanitizeVector3(body.linearVelocity);
+                return new Vector2(velocity.x, velocity.z).magnitude;
+            }
+        }
+        public float DisplaySpeedKph => CurrentSpeedMps * 3.6f;
+        public float CurrentSpeedKmh => DisplaySpeedKph;
 
         public int CollisionFeedbackCount { get; private set; }
         public int DriftFeedbackCount { get; private set; }
@@ -157,6 +170,7 @@ namespace NeonDistrict.Gameplay.Vehicles
             _currentState = initialState;
 
             ConfigurePhysicsBody();
+            _presentation ??= new VehiclePresentation(transform);
             CaptureBaseStats();
             ConfigureClassVisualFeedback();
             SyncFromRegistry();
@@ -275,8 +289,8 @@ namespace NeonDistrict.Gameplay.Vehicles
             _rb.linearDamping = 0.25f;
             _rb.angularDamping = 3.2f;
             _rb.interpolation = RigidbodyInterpolation.Interpolate;
-            // Keep continuous collision checks without sweeping the resting hull along the road.
-            _rb.collisionDetectionMode = CollisionDetectionMode.ContinuousSpeculative;
+            // G3D-20: ContinuousDynamic CCD for high-speed vehicles
+            _rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
             _rb.constraints = RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationZ;
             _rb.centerOfMass = new Vector3(0f, 0.35f, 0f);
 
@@ -342,50 +356,36 @@ namespace NeonDistrict.Gameplay.Vehicles
                 _maxDurability = Mathf.Max(1, rec.MaxDurability);
                 _durability = Mathf.Clamp(rec.Durability, 0, _maxDurability);
 
-                if (!rec.CanDrive && _isPlayerControlled)
+                if (_isPlayerControlled && (!rec.CanDrive || rec.State != VehicleState.StreetInUse))
                 {
                     SetPlayerControlled(false);
-                    OnVehicleDisabled?.Invoke(this, _currentState);
+                    if (!rec.CanDrive) OnVehicleDisabled?.Invoke(this, _currentState);
                 }
             }
+        }
+
+        private void OnDisable()
+        {
+            if (_isPlayerControlled) SetPlayerControlled(false);
         }
 
         public void SetPlayerControlled(bool controlled)
         {
-            SetPlayerControlled(controlled, controlled && NeonDistrictBootstrap.Instance
-                ? NeonDistrictBootstrap.Instance.FocusState : null);
-        }
-
-        internal void SetPlayerControlled(bool controlled, RuntimeFocusState focus)
-        {
-            // G3D-07: Always clear input latches on ownership switch
+            bool wasControlled = _isPlayerControlled;
             ClearInputs();
-            bool takingControl = controlled && CanBeDriven;
-            if (_rb && takingControl != _isPlayerControlled)
-            {
-                if (takingControl) _parkedSleepThreshold = _rb.sleepThreshold;
-                _rb.sleepThreshold = takingControl ? 0f : _parkedSleepThreshold;
-            }
-            _isPlayerControlled = takingControl;
-            _driverFocus = _isPlayerControlled ? focus : null;
+            _isPlayerControlled = controlled && isActiveAndEnabled && CanBeDriven;
 
             if (!_isPlayerControlled)
             {
-                IsDrifting = false;
-                IsNitroActive = false;
                 if (_rb != null && !_rb.isKinematic)
                 {
                     _rb.angularVelocity = Vector3.zero;
                 }
+                if (wasControlled) ControlReleased?.Invoke();
             }
             else
             {
                 _currentState = VehicleState.StreetInUse;
-                if (_rb)
-                {
-                    _rb.isKinematic = false;
-                    _rb.WakeUp();
-                }
             }
         }
 
@@ -393,6 +393,9 @@ namespace NeonDistrict.Gameplay.Vehicles
         {
             _throttleInput = 0f;
             _steerInput = 0f;
+            _steering = 0f;
+            _driveDemand = 0f;
+            _brakePressure = 0f;
             _handbrakeHeld = false;
             _nitroHeld = false;
             IsDrifting = false;
@@ -402,6 +405,8 @@ namespace NeonDistrict.Gameplay.Vehicles
         public void TeleportAndReset(Vector3 position, float yawDegrees)
         {
             ClearInputs();
+            _presentation?.SignalArrival();
+            _lastForwardSpeed = 0f;
             if (_rb != null)
             {
                 if (!_rb.isKinematic)
@@ -411,7 +416,6 @@ namespace NeonDistrict.Gameplay.Vehicles
                 }
                 _rb.position = SanitizeVector3(position);
                 _rb.rotation = Quaternion.Euler(0f, yawDegrees, 0f);
-                if (!_rb.isKinematic) _rb.WakeUp();
             }
             transform.SetPositionAndRotation(SanitizeVector3(position), Quaternion.Euler(0f, yawDegrees, 0f));
         }
@@ -425,7 +429,7 @@ namespace NeonDistrict.Gameplay.Vehicles
                 DisplayName = displayName,
                 VehicleClass = vehicleClass,
                 SpeedMps = spd,
-                SpeedKmh = spd * 3.6f,
+                SpeedKmh = DisplaySpeedKph,
                 NormalizedSpeed = topSpeed > 0.1f ? Mathf.Clamp01(spd / topSpeed) : 0f,
                 NitroCurrent = _nitroCurrent,
                 NitroCapacity = nitroCapacity,
@@ -482,13 +486,6 @@ namespace NeonDistrict.Gameplay.Vehicles
             }
         }
 
-        private void OnDisable()
-        {
-            if (!_isPlayerControlled) return;
-            SetPlayerControlled(false);
-            if (gameObject.scene.isLoaded) OnVehicleDisabled?.Invoke(this, _currentState);
-        }
-
         private void Update()
         {
             if (_impactCooldown > 0f) _impactCooldown -= Time.deltaTime;
@@ -497,16 +494,10 @@ namespace NeonDistrict.Gameplay.Vehicles
 
             UpdatePoliceSiren(Time.deltaTime);
 
-            if (_isPlayerControlled && !UsesFixedInput) ReadDrivingInput();
-        }
-
-        private static bool UsesFixedInput =>
-            InputSystem.settings.updateMode == InputSettings.UpdateMode.ProcessEventsInFixedUpdate;
-
-        private void ReadDrivingInput()
-        {
+            if (!_isPlayerControlled) return;
+            var focus = NeonDistrictBootstrap.Instance != null ? NeonDistrictBootstrap.Instance.FocusState : null;
             var kb = Keyboard.current;
-            if (kb == null || (_driverFocus && !_driverFocus.IsGameplayInputEnabled))
+            if (!CanBeDriven || kb == null || (focus != null && !focus.IsGameplayInputEnabled))
             {
                 ClearInputs();
                 return;
@@ -526,6 +517,15 @@ namespace NeonDistrict.Gameplay.Vehicles
             _nitroHeld = kb.leftShiftKey.isPressed || kb.rightShiftKey.isPressed;
         }
 
+        private void LateUpdate()
+        {
+            if (!_rb || _presentation == null) return;
+            float travel = Vector3.Dot(_rb.linearVelocity, transform.forward) * Time.deltaTime;
+            _presentation.Tick(travel, _steering,
+                !_isPlayerControlled && _currentState == VehicleState.StreetInUse && CanBeDriven,
+                _isPlayerControlled && _brakePressure > 0f);
+        }
+
         private void FixedUpdate()
         {
             if (_rb == null || _rb.isKinematic) return;
@@ -534,10 +534,8 @@ namespace NeonDistrict.Gameplay.Vehicles
 
             Vector3 vel = SanitizeVector3(_rb.linearVelocity);
             Vector3 horizontalVel = new Vector3(vel.x, 0f, vel.z);
-            // The interpolated render pose can lag the physics pose after a teleport or turn.
-            Quaternion rotation = _rb.rotation;
-            Vector3 forward = rotation * Vector3.forward;
-            Vector3 right = rotation * Vector3.right;
+            Vector3 forward = _rb.rotation * Vector3.forward;
+            Vector3 right = _rb.rotation * Vector3.right;
             float forwardSpeed = Vector3.Dot(horizontalVel, forward);
             float lateralSpeed = Vector3.Dot(horizontalVel, right);
 
@@ -547,6 +545,7 @@ namespace NeonDistrict.Gameplay.Vehicles
                 float dampedFwd = Mathf.MoveTowards(forwardSpeed, 0f, brakeDeceleration * 0.45f * dt);
                 float dampedLat = Mathf.MoveTowards(lateralSpeed, 0f, 18f * dt);
                 Vector3 nextVel = forward * dampedFwd + right * dampedLat;
+                _lastForwardSpeed = dampedFwd;
                 nextVel.y = Mathf.Clamp(vel.y, -15f, 4f);
                 _rb.linearVelocity = SanitizeVector3(nextVel);
                 IsDrifting = false;
@@ -555,10 +554,6 @@ namespace NeonDistrict.Gameplay.Vehicles
                 return;
             }
 
-            if (UsesFixedInput) ReadDrivingInput();
-            else if ((_driverFocus && !_driverFocus.IsGameplayInputEnabled) || Keyboard.current == null)
-                ClearInputs();
-            if (_throttleInput != 0f && _rb.IsSleeping()) _rb.WakeUp();
             // Nitro logic
             bool wantsNitro = _nitroHeld && _throttleInput > 0.1f && _nitroCurrent > 0.5f && !_handbrakeHeld;
             IsNitroActive = wantsNitro;
@@ -579,42 +574,14 @@ namespace NeonDistrict.Gameplay.Vehicles
             float activeAccel = IsNitroActive ? acceleration * nitroBoostMultiplier : acceleration;
             float activeTopSpeed = IsNitroActive ? topSpeed * nitroBoostMultiplier : topSpeed;
 
-            // Longitudinal acceleration / braking / reverse
-            if (_handbrakeHeld)
-            {
-                forwardSpeed = Mathf.MoveTowards(forwardSpeed, 0f, brakeDeceleration * 0.65f * dt);
-            }
-            else if (_throttleInput > 0.05f)
-            {
-                if (forwardSpeed < -0.5f)
-                {
-                    forwardSpeed = Mathf.MoveTowards(forwardSpeed, 0f, brakeDeceleration * dt);
-                }
-                else
-                {
-                    forwardSpeed = Mathf.MoveTowards(forwardSpeed, activeTopSpeed, activeAccel * _throttleInput * dt);
-                }
-            }
-            else if (_throttleInput < -0.05f)
-            {
-                if (forwardSpeed > 0.5f)
-                {
-                    forwardSpeed = Mathf.MoveTowards(forwardSpeed, 0f, brakeDeceleration * dt);
-                }
-                else
-                {
-                    forwardSpeed = Mathf.MoveTowards(forwardSpeed, -reverseTopSpeed, activeAccel * 0.75f * Mathf.Abs(_throttleInput) * dt);
-                }
-            }
-            else
-            {
-                forwardSpeed = Mathf.MoveTowards(forwardSpeed, 0f, coastDrag * dt);
-            }
+            forwardSpeed = AdvanceSpeed(forwardSpeed, activeAccel, activeTopSpeed, dt);
 
             // Steering & handbrake drift
             float absSpeed = Mathf.Abs(forwardSpeed);
             float speedFactor = Mathf.Clamp01(absSpeed / 4.5f);
-            float steerDir = forwardSpeed >= -0.1f ? 1f : -1f;
+            float steerDir = Mathf.Sign(forwardSpeed);
+            float steerRate = _steerInput == 0f || _steering * _steerInput < 0f ? 9f : 6f;
+            _steering = Mathf.MoveTowards(_steering, _steerInput, steerRate * dt);
             bool driftingNow = _handbrakeHeld && absSpeed > 2.2f && Mathf.Abs(_steerInput) > 0.05f;
             IsDrifting = driftingNow;
 
@@ -624,8 +591,8 @@ namespace NeonDistrict.Gameplay.Vehicles
                 _driftAudioCooldown = 0.25f;
             }
 
-            float driftYawBoost = IsDrifting ? 1.45f : 1.0f;
-            float yawDelta = _steerInput * steerDir * baseSteerRateDeg * handling * driftYawBoost * speedFactor * dt;
+            float yawScale = IsDrifting ? 1.45f : Mathf.Lerp(1f, 0.55f, Mathf.InverseLerp(8f, topSpeed, absSpeed));
+            float yawDelta = _steering * steerDir * baseSteerRateDeg * handling * yawScale * speedFactor * dt;
             if (Mathf.Abs(yawDelta) > 0.0001f)
             {
                 Quaternion nextRot = _rb.rotation * Quaternion.Euler(0f, yawDelta, 0f);
@@ -636,18 +603,40 @@ namespace NeonDistrict.Gameplay.Vehicles
             float lateralGrip = IsDrifting ? 3.0f : (14.0f * handling);
             if (IsDrifting)
             {
-                lateralSpeed = Mathf.Clamp(lateralSpeed - _steerInput * 4.5f * dt, -8f, 8f);
+                lateralSpeed = Mathf.Clamp(lateralSpeed - _steering * 4.5f * dt, -8f, 8f);
             }
             lateralSpeed = Mathf.MoveTowards(lateralSpeed, 0f, lateralGrip * dt);
 
             Vector3 finalVel = forward * forwardSpeed + right * lateralSpeed;
             finalVel.y = Mathf.Clamp(vel.y, -15f, 3f);
-            // The motor already integrated acceleration over dt. Use the same velocity
-            // path as idle braking and let the solver resolve contacts for this step.
             _rb.linearVelocity = SanitizeVector3(finalVel);
             _lastForwardSpeed = forwardSpeed;
 
             ClampWorldBoundsAndUpright();
+        }
+
+        private float AdvanceSpeed(float speed, float driveAcceleration, float speedLimit, float dt)
+        {
+            // Always brake to rest before engaging the opposite gear.
+            if (_handbrakeHeld || speed * _throttleInput < -0.05f)
+            {
+                _driveDemand = 0f;
+                _brakePressure = Mathf.MoveTowards(_brakePressure, 1f, 10f * dt);
+                float braking = _handbrakeHeld ? 0.65f : Mathf.Lerp(0.45f, 1f, _brakePressure);
+                return Mathf.MoveTowards(speed, 0f, brakeDeceleration * braking * dt);
+            }
+
+            _brakePressure = 0f;
+            if (_throttleInput == 0f)
+            {
+                _driveDemand = 0f;
+                return Mathf.MoveTowards(speed, 0f, coastDrag * dt);
+            }
+
+            _driveDemand = Mathf.MoveTowards(_driveDemand, 1f, 7f * dt);
+            bool reverse = _throttleInput < 0f;
+            float rate = driveAcceleration * _driveDemand * (reverse ? 0.75f : 1f);
+            return Mathf.MoveTowards(speed, reverse ? -reverseTopSpeed : speedLimit, rate * dt);
         }
 
         private void OnCollisionEnter(Collision collision)

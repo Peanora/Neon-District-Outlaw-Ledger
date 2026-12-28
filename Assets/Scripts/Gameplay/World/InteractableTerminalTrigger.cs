@@ -124,16 +124,14 @@ namespace NeonDistrict.Gameplay.World
             var kb = Keyboard.current;
             if (kb != null && kb.eKey.wasPressedThisFrame)
             {
-                // Check before consuming E even when this terminal updates before the mount controller.
+                // Single-frame E-key priority arbitration (RULE-51):
+                // Priority 1: Active contract objective in range; Priority 2: Closest world terminal; Priority 3: Vehicle mount
                 if (_playerTransform != null && ContractWorldOrchestrator.HasActiveObjectiveInRange(_playerTransform.position))
                 {
                     return;
                 }
 
-                if (!IsClosestInRangeTerminal() || PlayerVehicleMountController.WasInteractConsumedThisFrame) return;
-                foreach (var mount in FindObjectsByType<PlayerVehicleMountController>(FindObjectsSortMode.None))
-                    if (mount.HasCandidateFor(_playerTransform)) return;
-                if (PlayerVehicleMountController.TryConsumeInteractKeyThisFrame())
+                if (IsClosestInRangeTerminal() && PlayerVehicleMountController.TryConsumeInteractKeyThisFrame())
                 {
                     TriggerOpen();
                 }

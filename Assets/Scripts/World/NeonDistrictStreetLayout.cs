@@ -15,11 +15,7 @@ namespace NeonDistrict.World
 
             var root = result.WorldRoot;
             var catalog = result.Catalog;
-            if (root.transform.Find("RoadAndSidewalks"))
-            {
-                RestoreDistrictVisuals(root.transform, catalog);
-                return;
-            }
+            if (root.transform.Find("RoadAndSidewalks")) return;
 
             var asphaltMat = RealisticAssetCatalog.CreateUrpPbrMaterial(
                 "Mat_Asphalt_2K", catalog.asphaltPbr, new Vector2(28f, 28f), 0.28f, new Color(0.75f, 0.76f, 0.78f), catalog: catalog);
@@ -40,7 +36,6 @@ namespace NeonDistrict.World
             BuildStreetFurnitureAndVehicles(root.transform, catalog, result);
             BuildPerimeterEnclosure(root.transform, catalog, result);
             BuildBlocks(result, neonCyanMat, neonAmberMat);
-            GroundDistrictBuildings(root.transform, catalog);
             BuildStreetDetails(result);
             EnsureReflectionProbe(root.transform, MainIntersection, new Vector3(0, 3, 0), new Vector3(48, 26, 48));
             EnsureReflectionProbe(root.transform, CommercialPlaza, new Vector3(36, 3, 36), new Vector3(64, 40, 64));
@@ -116,6 +111,8 @@ namespace NeonDistrict.World
                     var block = CreateAnchor(group, $"{labels[q]}_Building_{x}_{z}", position);
                     block.rotation = Quaternion.Euler(0, yaw, 0);
                     FitBlock(block, models, variant, 15, height, masonry, glass);
+                    if (!block.GetComponentInChildren<Collider>())
+                        block.gameObject.AddComponent<BoxCollider>().center = Vector3.up * .5f;
                     if (q == 0 && (x == 0 || z == 0))
                         AddShopSign(block, variant % 2 == 0 ? cyan : amber, result);
                     result.SpawnedBuildingsCount++;
@@ -136,176 +133,6 @@ namespace NeonDistrict.World
                 CreateVisualBox(edge, $"SkylineBase_{side}_{i}", turn * new Vector3(22 * i, 5, 124),
                     side % 2 == 0 ? new Vector3(22, 10, 2) : new Vector3(2, 10, 22), masonry);
             }
-        }
-
-        public static void RestoreDistrictVisuals(Transform root, RealisticAssetCatalog catalog)
-        {
-            GroundDistrictBuildings(root, catalog);
-            var road = root ? root.Find("RoadAndSidewalks") : null;
-            if (!road) return;
-            var bed = road.Find("AsphaltRoadbed_200x200");
-            if (bed) ConfigureRoadbed(bed);
-            // Baked paint must never become a second contact surface for wheels.
-            foreach (Transform group in road)
-                if (group.name.StartsWith("Markings_", StringComparison.Ordinal))
-                    foreach (var collider in group.GetComponentsInChildren<Collider>(true))
-                        collider.enabled = false;
-        }
-
-        public static void GroundDistrictBuildings(Transform root, RealisticAssetCatalog catalog)
-        {
-            if (!root) return;
-            Material masonry = null;
-            foreach (var lot in root.GetComponentsInChildren<Transform>(true))
-            {
-                bool perimeter = lot.parent && lot.parent.name == "PerimeterEnclosure" &&
-                    lot.name.StartsWith("Perimeter_", StringComparison.Ordinal) &&
-                    !lot.name.StartsWith("Perimeter_Roadblock_", StringComparison.Ordinal);
-                // Some imported children also contain "_Building_" in their prefab names.
-                if (!perimeter && !IsDistrictBuilding(lot)) continue;
-                GroundBuilding(lot, perimeter ? 0f : SidewalkHeight, catalog, ref masonry);
-            }
-        }
-
-        public static bool IsDistrictBuilding(Transform lot) =>
-            lot && lot.parent && lot.parent.name.StartsWith("District_", StringComparison.Ordinal) &&
-            lot.name.Contains("_Building_");
-
-        public static bool EnsureBuildingGrounding(Transform buildingRoot, float groundY, RealisticAssetCatalog catalog = null)
-        {
-            Material masonry = null;
-            return GroundBuilding(buildingRoot, groundY, catalog, ref masonry);
-        }
-
-        private static bool GroundBuilding(Transform root, float groundY, RealisticAssetCatalog catalog, ref Material masonry)
-        {
-            bool Invalid(string reason)
-            {
-                Debug.LogWarning($"Building grounding skipped ({root}): {reason}");
-                return false;
-            }
-
-            if (!root) return Invalid("missing root");
-            var core = root.Find("SolidCore");
-            var plinth = root.Find("GroundBase");
-            var shell = new Bounds();
-            bool found = false;
-            foreach (var renderer in root.GetComponentsInChildren<MeshRenderer>(true))
-            {
-                if (!renderer.enabled || renderer.transform == core || renderer.transform == plinth ||
-                    !renderer.TryGetComponent<MeshFilter>(out var filter) || !filter.sharedMesh) continue;
-                // Ignore rejected prefab branches even when the entire baked lot is inactive.
-                var branch = renderer.transform;
-                while (branch != root && branch.gameObject.activeSelf) branch = branch.parent;
-                if (branch != root) continue;
-                // Measure in lot space so yaw and non-uniform lot scaling are applied just once.
-                var matrix = root.worldToLocalMatrix * renderer.localToWorldMatrix;
-                var bounds = renderer.localBounds;
-                for (int i = 0; i < 8; i++)
-                {
-                    var corner = matrix.MultiplyPoint3x4(new Vector3(
-                        (i & 1) == 0 ? bounds.min.x : bounds.max.x,
-                        (i & 2) == 0 ? bounds.min.y : bounds.max.y,
-                        (i & 4) == 0 ? bounds.min.z : bounds.max.z));
-                    if (!float.IsFinite(corner.sqrMagnitude)) return Invalid("non-finite shell");
-                    if (!found) shell = new Bounds(corner, Vector3.zero);
-                    else shell.Encapsulate(corner);
-                    found = true;
-                }
-            }
-
-            float up = root.TransformVector(Vector3.up).y;
-            var size = Vector3.Scale(shell.size, root.lossyScale);
-            if (!found || !float.IsFinite(size.sqrMagnitude + groundY * groundY) ||
-                Mathf.Min(size.x, size.y, size.z) < .01f || up <= .0001f)
-                return Invalid("empty or degenerate bounds");
-
-            float bottom = root.TransformPoint(shell.min).y;
-            if (bottom + size.y <= groundY) return Invalid("shell below ground");
-            // Clamp to a ground-relative target, never accumulate a sink on repeated collection.
-            float sink = Mathf.Max(0, bottom - (groundY - .005f));
-            if (sink > .0001f) root.position -= Vector3.up * sink;
-            float floor = shell.min.y + (groundY - .005f - root.TransformPoint(shell.min).y) / up;
-            float height = shell.max.y - floor;
-            if (!masonry && core && core.TryGetComponent<MeshRenderer>(out var existing) &&
-                existing.sharedMaterial && existing.sharedMaterial.renderQueue <= 2500 &&
-                !existing.sharedMaterial.IsKeywordEnabled("_SURFACE_TYPE_TRANSPARENT"))
-                masonry = existing.sharedMaterial;
-            if (!masonry)
-            {
-                masonry = StreetMaterial(catalog, "SolidMasonry", catalog ? catalog.brickPbr : default,
-                    new Color(.33f, .30f, .29f));
-                masonry.SetFloat("_Surface", 0);
-                masonry.SetFloat("_ZWrite", 1);
-                masonry.DisableKeyword("_SURFACE_TYPE_TRANSPARENT");
-                masonry.renderQueue = (int)UnityEngine.Rendering.RenderQueue.Geometry;
-            }
-            FitSolid(root, core, "SolidCore", shell, floor, height * .97f, .94f, masonry);
-            FitSolid(root, plinth, "GroundBase", shell, floor, Mathf.Min(height * .25f, 1.2f / up), .985f, masonry);
-            if (IsDistrictBuilding(root)) EnsureLotCollision(root, shell);
-            // The lot's distance cutoff may already have been baked before the solids existed.
-            if (root.TryGetComponent<LODGroup>(out var group) && group.lodCount > 0)
-            {
-                var levels = group.GetLODs();
-                var solid = root.Find("SolidCore").GetComponent<MeshRenderer>();
-                var foundation = root.Find("GroundBase").GetComponent<MeshRenderer>();
-                bool changed = false;
-                for (int i = 0; i < levels.Length; i++)
-                {
-                    var renderers = new List<Renderer>(levels[i].renderers);
-                    if (!renderers.Contains(solid)) renderers.Add(solid);
-                    if (!renderers.Contains(foundation)) renderers.Add(foundation);
-                    if (renderers.Count == levels[i].renderers.Length) continue;
-                    levels[i].renderers = renderers.ToArray();
-                    changed = true;
-                }
-                if (changed) group.SetLODs(levels);
-                group.RecalculateBounds();
-            }
-            return true;
-        }
-
-        private static void EnsureLotCollision(Transform root, Bounds shell)
-        {
-            // A baked lot wall may still use world dimensions from before the facade was scaled.
-            // Only refit the single lot box. Preserve compound walls and imported child shapes.
-            BoxCollider wall = null;
-            // Decorative cubes can still have disabled colliders until the end of the frame.
-            foreach (var collider in root.GetComponentsInChildren<Collider>(true))
-            {
-                if (!collider.enabled || collider.isTrigger) continue;
-                var branch = collider.transform;
-                while (branch != root && branch.gameObject.activeSelf) branch = branch.parent;
-                if (branch != root) continue;
-                if (wall || collider.transform != root || !(collider is BoxCollider box)) return;
-                wall = box;
-            }
-            if (!wall) wall = root.gameObject.AddComponent<BoxCollider>();
-            wall.center = shell.center;
-            wall.size = shell.size;
-        }
-
-        private static void FitSolid(Transform root, Transform part, string label, Bounds shell,
-            float floor, float height, float inset, Material material)
-        {
-            if (!part)
-            {
-                CreateVisualBox(root, label, root.position, Vector3.one, material);
-                part = root.Find(label);
-            }
-            part.localRotation = Quaternion.identity;
-            part.localPosition = new Vector3(shell.center.x, floor + height * .5f, shell.center.z);
-            part.localScale = new Vector3(shell.size.x * inset, height, shell.size.z * inset);
-            part.gameObject.SetActive(true);
-            if (!part.TryGetComponent<MeshFilter>(out var filter))
-                filter = part.gameObject.AddComponent<MeshFilter>();
-            if (!filter.sharedMesh) filter.sharedMesh = Resources.GetBuiltinResource<Mesh>("Cube.fbx");
-            if (!part.TryGetComponent<MeshRenderer>(out var renderer))
-                renderer = part.gameObject.AddComponent<MeshRenderer>();
-            renderer.enabled = true;
-            renderer.sharedMaterial = material;
-            // Older baked primitives can retain their cube collider. The lot owns collision.
-            foreach (var collider in part.GetComponents<Collider>()) collider.enabled = false;
         }
 
         private static bool SuitableModel(GameObject prefab)
