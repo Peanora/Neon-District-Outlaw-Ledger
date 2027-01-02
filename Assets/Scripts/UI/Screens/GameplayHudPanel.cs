@@ -5,7 +5,9 @@ using NeonDistrict.Core;
 using NeonDistrict.Core.Contracts;
 using NeonDistrict.Core.Economy;
 using NeonDistrict.Core.Models;
+using NeonDistrict.Gameplay.Contracts;
 using NeonDistrict.Gameplay.Player;
+using NeonDistrict.Gameplay.Wanted;
 using NeonDistrict.UI.Core;
 using NeonDistrict.World;
 using UnityEngine;
@@ -16,9 +18,14 @@ namespace NeonDistrict.UI.Screens
     public sealed class GameplayHudPanel : MonoBehaviour, IUiScreenPanel
     {
         private const float RadarSizePx = 196f;
-        private const float WorldHalfSpan = 100f;
+        public const float OnFootZoomRange = 55f;
+        public const float DrivingZoomRange = 115f;
+        private const float ZoomLerpSpeed = 6f;
 
         private readonly List<Image> _radarBlipPool = new List<Image>();
+        private readonly List<RadarBlipKind> _renderedBlipKinds = new List<RadarBlipKind>();
+        private readonly List<Vector2> _renderedBlipPositions = new List<Vector2>();
+        private readonly List<RectTransform> _navSegmentPool = new List<RectTransform>();
         private readonly List<Text> _wantedStarTexts = new List<Text>();
 
         private HudSnapshot _snapshot = new HudSnapshot();
@@ -33,8 +40,16 @@ namespace NeonDistrict.UI.Screens
         private RectTransform _radarFieldRt;
         private RectTransform _playerMarkerRt;
         private RectTransform _routeLineRt;
+        private RectTransform _searchZoneRt;
+        private Image _searchZoneImage;
         private Text _districtNameText;
+        private Text _zoomRangeText;
         private Text _waypointDistanceText;
+
+        // Tactical V2.3 Tailing & Pursuit Alert Card
+        private GameObject _tacticalAlertRoot;
+        private Text _tailingAlertText;
+        private Text _pursuitAlertText;
 
         // Top-right: Accounts, Wanted, City Alert & Weather
         private Text _cashText;
@@ -93,7 +108,21 @@ namespace NeonDistrict.UI.Screens
         public GameObject DrivingPanelRoot => _drivingPanelRoot;
         public GameObject ContextPromptRoot => _contextPromptRoot;
         public GameObject OnboardingPanelRoot => _onboardingRoot;
+        public GameObject TacticalAlertRoot => _tacticalAlertRoot;
+        public float CurrentZoomRange { get; private set; } = OnFootZoomRange;
+        public float TargetZoomRange => _snapshot != null && _snapshot.IsDriving ? DrivingZoomRange : OnFootZoomRange;
+        public bool IsDrivingZoomMode => _snapshot != null && _snapshot.IsDriving;
         public int ActiveRadarBlipCount { get; private set; }
+        public int ActivePoliceBlipCount { get; private set; }
+        public int ActiveRoadblockBlipCount { get; private set; }
+        public int ActiveNavSegmentCount { get; private set; }
+        public bool IsSearchZoneHighlighted { get; private set; }
+        public Vector2 PlayerMarkerRadarPosition => _playerMarkerRt != null ? _playerMarkerRt.anchoredPosition : Vector2.zero;
+        public Vector2 SearchZoneRadarPosition => _searchZoneRt != null ? _searchZoneRt.anchoredPosition : Vector2.zero;
+        public float SearchZoneRadarDiameterPx => _searchZoneRt != null ? _searchZoneRt.sizeDelta.x : 0f;
+        public string DisplayedZoomRangeText => _zoomRangeText != null ? _zoomRangeText.text : string.Empty;
+        public string DisplayedTailingAlert => _tailingAlertText != null ? _tailingAlertText.text : string.Empty;
+        public string DisplayedPursuitAlert => _pursuitAlertText != null ? _pursuitAlertText.text : string.Empty;
         public string DisplayedAccountsSummary => $"{_cashText?.text} | {_bankText?.text} | {_dirtyText?.text}";
         public string DisplayedWantedSummary => _wantedStatusText != null ? _wantedStatusText.text : string.Empty;
         public string DisplayedContractSummary => _contractTitleText != null ? _contractTitleText.text : string.Empty;
@@ -119,6 +148,7 @@ namespace NeonDistrict.UI.Screens
             BuildRadarMinimap();
             BuildTopRightEconomyAndWanted();
             BuildContractTracker();
+            BuildTacticalAlertCard();
             BuildBottomLeftVitalsAndOnboarding();
             BuildBottomRightWeaponAndDriving();
             BuildBottomCenterPrompts();
@@ -330,7 +360,52 @@ namespace NeonDistrict.UI.Screens
             }
 
             ApplyHints(hints);
+            EnrichRuntimeV23Snapshot(snapshot);
+            UpdateTacticalAlerts(snapshot);
             UpdateRadarMinimap(snapshot);
+        }
+
+        public void StepMinimapZoom(float deltaTime, bool immediate = false)
+        {
+            float target = TargetZoomRange;
+            if (immediate || deltaTime <= 0f)
+            {
+                CurrentZoomRange = target;
+            }
+            else
+            {
+                float t = 1f - Mathf.Exp(-ZoomLerpSpeed * deltaTime);
+                CurrentZoomRange = Mathf.Lerp(CurrentZoomRange, target, t);
+                if (Mathf.Abs(CurrentZoomRange - target) < 0.05f)
+                {
+                    CurrentZoomRange = target;
+                }
+            }
+
+            if (_built && _snapshot != null)
+            {
+                UpdateRadarMinimap(_snapshot);
+            }
+        }
+
+        public Vector2 ProjectWorldToRadar(Vector3 worldPos)
+        {
+            Vector3 origin = _snapshot != null ? _snapshot.PlayerWorldPosition : Vector3.zero;
+            return WorldToRadarRelative(worldPos, origin, CurrentZoomRange);
+        }
+
+        public bool TryGetBlipRadarPosition(RadarBlipKind kind, out Vector2 radarPos)
+        {
+            for (int i = 0; i < _renderedBlipKinds.Count && i < _renderedBlipPositions.Count; i++)
+            {
+                if (_renderedBlipKinds[i] == kind)
+                {
+                    radarPos = _renderedBlipPositions[i];
+                    return true;
+                }
+            }
+            radarPos = Vector2.zero;
+            return false;
         }
 
         private void Update()
@@ -338,6 +413,11 @@ namespace NeonDistrict.UI.Screens
             if (!_built || !IsVisible) return;
             if (_attackFeedback.text.Length > 0 && Time.time >= _feedbackUntil)
                 _attackFeedback.text = string.Empty;
+
+            if (Mathf.Abs(CurrentZoomRange - TargetZoomRange) > 0.05f)
+            {
+                StepMinimapZoom(Time.unscaledDeltaTime);
+            }
 
             bool dirty = false;
             if (_boundPlayer != null)
@@ -432,10 +512,17 @@ namespace NeonDistrict.UI.Screens
 
             _districtNameText = ChineseUiStyleFactory.CreateText("DistrictLabel", container, "商业中心广场", 14, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft, FontStyle.Bold);
             _districtNameText.rectTransform.anchorMin = new Vector2(0f, 1f);
-            _districtNameText.rectTransform.anchorMax = new Vector2(1f, 1f);
-            _districtNameText.rectTransform.pivot = new Vector2(0.5f, 1f);
-            _districtNameText.rectTransform.anchoredPosition = new Vector2(0f, -4f);
-            _districtNameText.rectTransform.sizeDelta = new Vector2(-16f, 22f);
+            _districtNameText.rectTransform.anchorMax = new Vector2(0.66f, 1f);
+            _districtNameText.rectTransform.pivot = new Vector2(0f, 1f);
+            _districtNameText.rectTransform.anchoredPosition = new Vector2(8f, -4f);
+            _districtNameText.rectTransform.sizeDelta = new Vector2(-8f, 22f);
+
+            _zoomRangeText = ChineseUiStyleFactory.CreateText("ZoomRangeLabel", container, "步行 55m", 12, ChineseUiStyleFactory.AccentAmber, TextAnchor.MiddleRight, FontStyle.Bold);
+            _zoomRangeText.rectTransform.anchorMin = new Vector2(0.62f, 1f);
+            _zoomRangeText.rectTransform.anchorMax = new Vector2(1f, 1f);
+            _zoomRangeText.rectTransform.pivot = new Vector2(1f, 1f);
+            _zoomRangeText.rectTransform.anchoredPosition = new Vector2(-8f, -4f);
+            _zoomRangeText.rectTransform.sizeDelta = new Vector2(-8f, 22f);
 
             _radarFieldRt = ChineseUiStyleFactory.CreatePanel("RadarField", container, new Color(0.03f, 0.06f, 0.11f, 0.96f), ChineseUiStyleFactory.BorderSubtle);
             _radarFieldRt.anchorMin = new Vector2(0.5f, 1f);
@@ -458,7 +545,16 @@ namespace NeonDistrict.UI.Screens
             roadV.sizeDelta = new Vector2(10f, 0f);
             roadV.GetComponent<Image>().raycastTarget = false;
 
-            // Route guidance line
+            // Police last-known-position search zone highlight
+            _searchZoneRt = ChineseUiStyleFactory.CreatePanel("PoliceSearchZone", _radarFieldRt, new Color(0.96f, 0.52f, 0.12f, 0.22f), new Color(0.96f, 0.26f, 0.20f, 0.85f));
+            _searchZoneRt.anchorMin = new Vector2(0.5f, 0.5f);
+            _searchZoneRt.anchorMax = new Vector2(0.5f, 0.5f);
+            _searchZoneRt.sizeDelta = new Vector2(48f, 48f);
+            _searchZoneImage = _searchZoneRt.GetComponent<Image>();
+            _searchZoneImage.raycastTarget = false;
+            _searchZoneRt.gameObject.SetActive(false);
+
+            // Route guidance line (segment 0 of dynamic nav polyline)
             _routeLineRt = ChineseUiStyleFactory.CreatePanel("RouteLine", _radarFieldRt, ChineseUiStyleFactory.AccentAmber);
             _routeLineRt.anchorMin = new Vector2(0.5f, 0.5f);
             _routeLineRt.anchorMax = new Vector2(0.5f, 0.5f);
@@ -466,15 +562,25 @@ namespace NeonDistrict.UI.Screens
             _routeLineRt.sizeDelta = new Vector2(0f, 2.5f);
             _routeLineRt.GetComponent<Image>().raycastTarget = false;
             _routeLineRt.gameObject.SetActive(false);
+            _navSegmentPool.Clear();
+            _navSegmentPool.Add(_routeLineRt);
 
-            // Player marker
+            // Player marker with heading arrow tip
             _playerMarkerRt = ChineseUiStyleFactory.CreatePanel("PlayerMarker", _radarFieldRt, ChineseUiStyleFactory.AccentCyan, Color.white);
             _playerMarkerRt.anchorMin = new Vector2(0.5f, 0.5f);
             _playerMarkerRt.anchorMax = new Vector2(0.5f, 0.5f);
             _playerMarkerRt.sizeDelta = new Vector2(9f, 9f);
             _playerMarkerRt.GetComponent<Image>().raycastTarget = false;
 
-            _waypointDistanceText = ChineseUiStyleFactory.CreateText("WaypointDist", container, "雷达范围 200m×200m", 12, ChineseUiStyleFactory.TextSecondary, TextAnchor.MiddleLeft);
+            var headingTip = ChineseUiStyleFactory.CreatePanel("PlayerHeadingTip", _playerMarkerRt, Color.white);
+            headingTip.anchorMin = new Vector2(0.5f, 1f);
+            headingTip.anchorMax = new Vector2(0.5f, 1f);
+            headingTip.pivot = new Vector2(0.5f, 0f);
+            headingTip.anchoredPosition = new Vector2(0f, 1f);
+            headingTip.sizeDelta = new Vector2(3f, 6f);
+            headingTip.GetComponent<Image>().raycastTarget = false;
+
+            _waypointDistanceText = ChineseUiStyleFactory.CreateText("WaypointDist", container, "视野 55m · 步行", 12, ChineseUiStyleFactory.TextSecondary, TextAnchor.MiddleLeft);
             _waypointDistanceText.rectTransform.anchorMin = new Vector2(0f, 0f);
             _waypointDistanceText.rectTransform.anchorMax = new Vector2(1f, 0f);
             _waypointDistanceText.rectTransform.pivot = new Vector2(0.5f, 0f);
@@ -565,6 +671,26 @@ namespace NeonDistrict.UI.Screens
             _contractTimerText.rectTransform.sizeDelta = new Vector2(0f, 18f);
 
             _contractCardRoot = card.gameObject;
+        }
+
+        private void BuildTacticalAlertCard()
+        {
+            var card = ChineseUiStyleFactory.CreatePanel("TacticalAlertCard", transform, new Color(0.08f, 0.09f, 0.14f, 0.92f), ChineseUiStyleFactory.AccentCrimson);
+            card.anchorMin = new Vector2(0f, 1f);
+            card.anchorMax = new Vector2(0f, 1f);
+            card.pivot = new Vector2(0f, 1f);
+            card.anchoredPosition = new Vector2(20f, -444f);
+            card.sizeDelta = new Vector2(310f, 84f);
+            ChineseUiStyleFactory.AddVerticalLayout(card.gameObject, 10, 4f);
+
+            _tailingAlertText = ChineseUiStyleFactory.CreateText("TailingAlert", card, string.Empty, 13, ChineseUiStyleFactory.AccentAmber, TextAnchor.UpperLeft, FontStyle.Bold);
+            _tailingAlertText.rectTransform.sizeDelta = new Vector2(0f, 34f);
+
+            _pursuitAlertText = ChineseUiStyleFactory.CreateText("PursuitAlert", card, string.Empty, 12, ChineseUiStyleFactory.TextPrimary, TextAnchor.UpperLeft);
+            _pursuitAlertText.rectTransform.sizeDelta = new Vector2(0f, 26f);
+
+            _tacticalAlertRoot = card.gameObject;
+            _tacticalAlertRoot.SetActive(false);
         }
 
         private void BuildBottomLeftVitalsAndOnboarding()
@@ -692,12 +818,203 @@ namespace NeonDistrict.UI.Screens
             chip.sizeDelta = new Vector2(112f, 32f);
         }
 
+        private void EnrichRuntimeV23Snapshot(HudSnapshot snapshot)
+        {
+            if (!Application.isPlaying) return;
+            var coord = GameRuntimeCoordinator.Instance;
+            if (coord == null) return;
+
+            if (coord.WantedDirector != null)
+            {
+                var pursuit = coord.WantedDirector.GetPursuitSnapshot();
+                if (pursuit != null)
+                {
+                    if ((snapshot.DiscoveredPolicePositions == null || snapshot.DiscoveredPolicePositions.Count == 0) &&
+                        pursuit.DiscoveredPoliceUnits != null && pursuit.DiscoveredPoliceUnits.Count > 0)
+                    {
+                        snapshot.DiscoveredPolicePositions ??= new List<Vector3>();
+                        for (int i = 0; i < pursuit.DiscoveredPoliceUnits.Count; i++)
+                        {
+                            snapshot.DiscoveredPolicePositions.Add(pursuit.DiscoveredPoliceUnits[i].Position);
+                        }
+                    }
+
+                    if ((snapshot.RoadblockPositions == null || snapshot.RoadblockPositions.Count == 0) &&
+                        pursuit.ActiveRoadblockPositions != null && pursuit.ActiveRoadblockPositions.Count > 0)
+                    {
+                        snapshot.RoadblockPositions ??= new List<Vector3>();
+                        snapshot.RoadblockPositions.AddRange(pursuit.ActiveRoadblockPositions);
+                    }
+
+                    if (!snapshot.HasPoliceSearchZone && pursuit.PursuitPhase == PursuitPhase.AreaSearch && pursuit.SearchRadius > 0.5f)
+                    {
+                        snapshot.HasPoliceSearchZone = true;
+                        snapshot.PoliceSearchCenter = pursuit.LastKnownPlayerPos;
+                        snapshot.PoliceSearchRadius = pursuit.SearchRadius;
+                        snapshot.PoliceSearchRemainingSeconds = pursuit.SearchRemainingTime;
+                    }
+
+                    if (string.IsNullOrEmpty(snapshot.PursuitPhaseLabel) && pursuit.PursuitPhase != PursuitPhase.None)
+                    {
+                        snapshot.PursuitPhaseLabel = FormatPursuitPhase(pursuit.PursuitPhase);
+                    }
+
+                    snapshot.IsPlayerInCover = snapshot.IsPlayerInCover || pursuit.IsPlayerInCover;
+                    snapshot.IsVehicleDisguised = snapshot.IsVehicleDisguised || coord.WantedDirector.IsVehicleDisguised;
+                    if (string.IsNullOrEmpty(snapshot.LastEvadeMethod))
+                    {
+                        snapshot.LastEvadeMethod = pursuit.LastEvadeMethod ?? string.Empty;
+                    }
+                }
+            }
+
+            if (!snapshot.IsShadowTrailActive && coord.ContractOrchestrator != null && coord.ContractOrchestrator.IsShadowTrailActive)
+            {
+                ShadowTrailWorldSnapshot st = coord.ContractOrchestrator.GetShadowTrailSnapshot();
+                if (st.IsActive)
+                {
+                    snapshot.IsShadowTrailActive = true;
+                    snapshot.ShadowTrailStage = st.Stage;
+                    snapshot.ShadowTrailTargetBehavior = st.TargetBehavior;
+                    snapshot.ShadowTrailDistanceMeters = st.DistanceToTargetMeters;
+                    snapshot.ShadowTrailSuspicionNormalized = st.SuspicionNormalized;
+                    snapshot.ShadowTrailLostContactRemainingSeconds = Mathf.Max(0f, st.LostContactLimitSeconds - st.LostContactTimer);
+                    snapshot.ShadowTrailInvestigationProgress = st.InvestigationProgress;
+                    snapshot.ShadowTrailTooCloseWarning = st.IsTooCloseWarning;
+                    snapshot.ShadowTrailTooFarWarning = st.IsTooFarWarning;
+                    snapshot.ShadowTrailCanRetry = st.CanRetryTailing;
+                    snapshot.ShadowTrailStatusHint = st.StatusMessageZh ?? string.Empty;
+                }
+            }
+        }
+
+        private void UpdateTacticalAlerts(HudSnapshot snapshot)
+        {
+            if (_tacticalAlertRoot == null) return;
+
+            string tailText = string.Empty;
+            Color tailColor = ChineseUiStyleFactory.AccentAmber;
+            if (snapshot.IsShadowTrailActive)
+            {
+                if (snapshot.ShadowTrailCanRetry)
+                {
+                    tailText = string.IsNullOrWhiteSpace(snapshot.ShadowTrailStatusHint)
+                        ? "尾随失败：目标已警觉逃离或跟丢 · 按 [R] 重试"
+                        : snapshot.ShadowTrailStatusHint;
+                    tailColor = ChineseUiStyleFactory.AccentCrimson;
+                }
+                else if (snapshot.ShadowTrailTooCloseWarning)
+                {
+                    int suspPct = Mathf.RoundToInt(Mathf.Clamp01(snapshot.ShadowTrailSuspicionNormalized) * 100f);
+                    string counterHint = FormatTargetBehaviorWarning(snapshot.ShadowTrailTargetBehavior);
+                    tailText = $"尾随过近预警（{Mathf.RoundToInt(snapshot.ShadowTrailDistanceMeters)}m）· 怀疑度 {suspPct}%{counterHint}";
+                    tailColor = ChineseUiStyleFactory.AccentCrimson;
+                }
+                else if (snapshot.ShadowTrailTooFarWarning)
+                {
+                    tailText = $"尾随过远预警（{Mathf.RoundToInt(snapshot.ShadowTrailDistanceMeters)}m）· {snapshot.ShadowTrailLostContactRemainingSeconds:F1}s 后跟丢";
+                    tailColor = ChineseUiStyleFactory.AccentAmber;
+                }
+                else if (snapshot.ShadowTrailTargetBehavior == ShadowTrailTargetBehavior.Rerouting ||
+                         snapshot.ShadowTrailTargetBehavior == ShadowTrailTargetBehavior.Fleeing)
+                {
+                    tailText = snapshot.ShadowTrailTargetBehavior == ShadowTrailTargetBehavior.Fleeing
+                        ? "目标反跟踪警报：目标发现被跟踪正在逃离！"
+                        : "目标反跟踪提示：目标起疑并已临时变道，请拉开距离";
+                    tailColor = ChineseUiStyleFactory.AccentCrimson;
+                }
+                else if (snapshot.ShadowTrailStage == ShadowTrailStage.StealthInvestigate)
+                {
+                    int pct = Mathf.RoundToInt(Mathf.Clamp01(snapshot.ShadowTrailInvestigationProgress) * 100f);
+                    tailText = $"隐蔽调查进度：{pct}%（保持蹲伏或掩体隐蔽）";
+                    tailColor = ChineseUiStyleFactory.AccentCyan;
+                }
+                else if (snapshot.ShadowTrailStage == ShadowTrailStage.ChoicePending || snapshot.ShadowTrailStage == ShadowTrailStage.IntelAcquired)
+                {
+                    tailText = "情报已获取！按 [M] 或 [1]/[2] 选择交付雇主或出售给敌对势力";
+                    tailColor = ChineseUiStyleFactory.AccentEmerald;
+                }
+                else if (!string.IsNullOrWhiteSpace(snapshot.ShadowTrailStatusHint))
+                {
+                    tailText = snapshot.ShadowTrailStatusHint;
+                    tailColor = ChineseUiStyleFactory.AccentCyan;
+                }
+            }
+
+            string pursuitText = string.Empty;
+            Color pursuitColor = ChineseUiStyleFactory.TextPrimary;
+            if (!string.IsNullOrWhiteSpace(snapshot.PursuitPhaseLabel) || snapshot.HasPoliceSearchZone || snapshot.IsPlayerInCover || snapshot.IsVehicleDisguised)
+            {
+                string phase = !string.IsNullOrWhiteSpace(snapshot.PursuitPhaseLabel)
+                    ? snapshot.PursuitPhaseLabel
+                    : (snapshot.HasPoliceSearchZone ? "区域搜索" : string.Empty);
+
+                var parts = new List<string>(4);
+                if (!string.IsNullOrEmpty(phase))
+                {
+                    if (snapshot.HasPoliceSearchZone && snapshot.PoliceSearchRemainingSeconds > 0.1f)
+                    {
+                        parts.Add($"追捕状态：{phase}（搜索剩余 {snapshot.PoliceSearchRemainingSeconds:F1}s）");
+                    }
+                    else
+                    {
+                        parts.Add($"追捕状态：{phase}");
+                    }
+                }
+                if (snapshot.IsPlayerInCover) parts.Add("掩体隐蔽生效");
+                if (snapshot.IsVehicleDisguised) parts.Add("换车伪装脱战");
+                if (!string.IsNullOrWhiteSpace(snapshot.LastEvadeMethod) && phase.Contains("摆脱"))
+                {
+                    parts.Add($"脱战方式：{snapshot.LastEvadeMethod}");
+                }
+
+                pursuitText = string.Join(" · ", parts);
+                pursuitColor = phase.Contains("摆脱")
+                    ? ChineseUiStyleFactory.AccentEmerald
+                    : (snapshot.HasPoliceSearchZone ? ChineseUiStyleFactory.AccentAmber : ChineseUiStyleFactory.AccentCrimson);
+            }
+
+            bool show = !string.IsNullOrEmpty(tailText) || !string.IsNullOrEmpty(pursuitText);
+            _tacticalAlertRoot.SetActive(show);
+            if (!show) return;
+
+            _tailingAlertText.gameObject.SetActive(!string.IsNullOrEmpty(tailText));
+            _tailingAlertText.text = tailText;
+            _tailingAlertText.color = tailColor;
+
+            _pursuitAlertText.gameObject.SetActive(!string.IsNullOrEmpty(pursuitText));
+            _pursuitAlertText.text = pursuitText;
+            _pursuitAlertText.color = pursuitColor;
+        }
+
         private void UpdateRadarMinimap(HudSnapshot snapshot)
         {
-            Vector2 playerRadarPos = WorldToRadar(snapshot.PlayerWorldPosition);
+            Vector3 playerPos = snapshot.PlayerWorldPosition;
+            Vector2 playerRadarPos = Vector2.zero;
             _playerMarkerRt.anchoredPosition = playerRadarPos;
             _playerMarkerRt.localRotation = Quaternion.Euler(0f, 0f, -snapshot.PlayerYawDegrees);
-            _districtNameText.text = ResolveDistrictName(snapshot.PlayerWorldPosition);
+            _districtNameText.text = ResolveDistrictName(playerPos);
+
+            if (_zoomRangeText != null)
+            {
+                string modeLabel = snapshot.IsDriving ? "驾驶" : "步行";
+                _zoomRangeText.text = $"{modeLabel} {Mathf.RoundToInt(CurrentZoomRange)}m";
+            }
+
+            // Search zone circle (last-known player position)
+            IsSearchZoneHighlighted = snapshot.HasPoliceSearchZone && snapshot.PoliceSearchRadius > 0.5f;
+            if (_searchZoneRt != null)
+            {
+                _searchZoneRt.gameObject.SetActive(IsSearchZoneHighlighted);
+                if (IsSearchZoneHighlighted)
+                {
+                    float half = RadarSizePx * 0.5f - 8f;
+                    Vector2 zoneCenter = WorldToRadarRelative(snapshot.PoliceSearchCenter, playerPos, CurrentZoomRange);
+                    float radiusPx = Mathf.Clamp((snapshot.PoliceSearchRadius / Mathf.Max(1f, CurrentZoomRange)) * half, 12f, RadarSizePx * 0.92f);
+                    _searchZoneRt.anchoredPosition = zoneCenter;
+                    _searchZoneRt.sizeDelta = new Vector2(radiusPx * 2f, radiusPx * 2f);
+                }
+            }
 
             var effectiveBlips = new List<RadarBlipData>();
             if (snapshot.Blips != null && snapshot.Blips.Count > 0)
@@ -716,8 +1033,38 @@ namespace NeonDistrict.UI.Screens
                 }
             }
 
+            // Append discovered police units & roadblocks if not already in snapshot.Blips
+            if (snapshot.DiscoveredPolicePositions != null)
+            {
+                for (int i = 0; i < snapshot.DiscoveredPolicePositions.Count; i++)
+                {
+                    Vector3 pos = snapshot.DiscoveredPolicePositions[i];
+                    if (!ContainsBlipNear(effectiveBlips, RadarBlipKind.Police, pos, 1.5f))
+                    {
+                        effectiveBlips.Add(new RadarBlipData(RadarBlipKind.Police, "警车", pos));
+                    }
+                }
+            }
+
+            if (snapshot.RoadblockPositions != null)
+            {
+                for (int i = 0; i < snapshot.RoadblockPositions.Count; i++)
+                {
+                    Vector3 pos = snapshot.RoadblockPositions[i];
+                    if (!ContainsBlipNear(effectiveBlips, RadarBlipKind.Roadblock, pos, 1.5f))
+                    {
+                        effectiveBlips.Add(new RadarBlipData(RadarBlipKind.Roadblock, "道路封锁", pos));
+                    }
+                }
+            }
+
             EnsureBlipPoolSize(effectiveBlips.Count);
             ActiveRadarBlipCount = effectiveBlips.Count;
+            ActivePoliceBlipCount = 0;
+            ActiveRoadblockBlipCount = 0;
+            _renderedBlipKinds.Clear();
+            _renderedBlipPositions.Clear();
+
             for (int i = 0; i < _radarBlipPool.Count; i++)
             {
                 var blipImg = _radarBlipPool[i];
@@ -728,33 +1075,95 @@ namespace NeonDistrict.UI.Screens
                 }
 
                 var data = effectiveBlips[i];
+                if (data.Kind == RadarBlipKind.Police) ActivePoliceBlipCount++;
+                else if (data.Kind == RadarBlipKind.Roadblock) ActiveRoadblockBlipCount++;
+
                 blipImg.gameObject.SetActive(true);
                 blipImg.color = GetBlipColor(data.Kind);
-                float size = data.Kind == RadarBlipKind.Police || data.Kind == RadarBlipKind.ContractObjective ? 8f : 7f;
-                blipImg.rectTransform.sizeDelta = new Vector2(size, size);
-                blipImg.rectTransform.anchoredPosition = WorldToRadar(data.WorldPosition);
+                blipImg.rectTransform.sizeDelta = GetBlipSize(data.Kind);
+                Vector2 mapped = WorldToRadarRelative(data.WorldPosition, playerPos, CurrentZoomRange);
+                blipImg.rectTransform.anchoredPosition = mapped;
+                _renderedBlipKinds.Add(data.Kind);
+                _renderedBlipPositions.Add(mapped);
             }
+
+            UpdateNavigationPolyline(snapshot, playerPos);
+        }
+
+        private void UpdateNavigationPolyline(HudSnapshot snapshot, Vector3 playerPos)
+        {
+            var navPoints = new List<Vector2>();
+            if (snapshot.NavigationPathWorldPoints != null && snapshot.NavigationPathWorldPoints.Count >= 2)
+            {
+                for (int i = 0; i < snapshot.NavigationPathWorldPoints.Count; i++)
+                {
+                    navPoints.Add(WorldToRadarRelative(snapshot.NavigationPathWorldPoints[i], playerPos, CurrentZoomRange));
+                }
+            }
+            else if (snapshot.WaypointWorldPosition.HasValue)
+            {
+                navPoints.Add(Vector2.zero);
+                navPoints.Add(WorldToRadarRelative(snapshot.WaypointWorldPosition.Value, playerPos, CurrentZoomRange));
+            }
+
+            int segCount = Mathf.Max(0, navPoints.Count - 1);
+            EnsureNavSegmentPoolSize(segCount);
+
+            int renderedSegments = 0;
+            for (int i = 0; i < _navSegmentPool.Count; i++)
+            {
+                var segRt = _navSegmentPool[i];
+                if (i >= segCount)
+                {
+                    segRt.gameObject.SetActive(false);
+                    continue;
+                }
+
+                Vector2 a = navPoints[i];
+                Vector2 b = navPoints[i + 1];
+                Vector2 delta = b - a;
+                float distPx = delta.magnitude;
+                bool visible = distPx > 1.5f;
+                segRt.gameObject.SetActive(visible);
+                if (!visible) continue;
+
+                renderedSegments++;
+                segRt.anchoredPosition = a;
+                segRt.sizeDelta = new Vector2(distPx, 2.5f);
+                float angle = Mathf.Atan2(delta.y, delta.x) * Mathf.Rad2Deg;
+                segRt.localRotation = Quaternion.Euler(0f, 0f, angle);
+            }
+
+            ActiveNavSegmentCount = renderedSegments;
 
             if (snapshot.WaypointWorldPosition.HasValue)
             {
-                Vector2 targetRadar = WorldToRadar(snapshot.WaypointWorldPosition.Value);
-                Vector2 delta = targetRadar - playerRadarPos;
-                float distPx = delta.magnitude;
-                _routeLineRt.gameObject.SetActive(distPx > 2f);
-                _routeLineRt.anchoredPosition = playerRadarPos;
-                _routeLineRt.sizeDelta = new Vector2(distPx, 2.5f);
-                float angle = Mathf.Atan2(delta.y, delta.x) * Mathf.Rad2Deg;
-                _routeLineRt.localRotation = Quaternion.Euler(0f, 0f, angle);
-
                 float worldDist = Vector3.Distance(
-                    new Vector3(snapshot.PlayerWorldPosition.x, 0f, snapshot.PlayerWorldPosition.z),
+                    new Vector3(playerPos.x, 0f, playerPos.z),
                     new Vector3(snapshot.WaypointWorldPosition.Value.x, 0f, snapshot.WaypointWorldPosition.Value.z));
-                _waypointDistanceText.text = $"路线指引 · 目标距离 {Mathf.RoundToInt(worldDist)}m";
+                string rbTag = ActiveRoadblockBlipCount > 0 ? $" · 封锁 {ActiveRoadblockBlipCount}" : string.Empty;
+                _waypointDistanceText.text = $"导航目标 {Mathf.RoundToInt(worldDist)}m{rbTag}";
             }
             else
             {
-                _routeLineRt.gameObject.SetActive(false);
-                _waypointDistanceText.text = $"坐标 ({Mathf.RoundToInt(snapshot.PlayerWorldPosition.x)}, {Mathf.RoundToInt(snapshot.PlayerWorldPosition.z)})";
+                string rbTag = ActiveRoadblockBlipCount > 0 ? $" · 封锁 {ActiveRoadblockBlipCount}" : string.Empty;
+                _waypointDistanceText.text = $"坐标 ({Mathf.RoundToInt(playerPos.x)}, {Mathf.RoundToInt(playerPos.z)}){rbTag}";
+            }
+        }
+
+        private void EnsureNavSegmentPoolSize(int needed)
+        {
+            while (_navSegmentPool.Count < needed)
+            {
+                var seg = ChineseUiStyleFactory.CreatePanel($"NavSegment_{_navSegmentPool.Count}", _radarFieldRt, ChineseUiStyleFactory.AccentAmber);
+                seg.anchorMin = new Vector2(0.5f, 0.5f);
+                seg.anchorMax = new Vector2(0.5f, 0.5f);
+                seg.pivot = new Vector2(0f, 0.5f);
+                seg.sizeDelta = new Vector2(0f, 2.5f);
+                seg.GetComponent<Image>().raycastTarget = false;
+                seg.SetSiblingIndex(3);
+                seg.gameObject.SetActive(false);
+                _navSegmentPool.Add(seg);
             }
         }
 
@@ -768,17 +1177,43 @@ namespace NeonDistrict.UI.Screens
                 blip.sizeDelta = new Vector2(7f, 7f);
                 var img = blip.GetComponent<Image>();
                 img.raycastTarget = false;
-                blip.SetSiblingIndex(2); // Keep player marker on top
+                blip.SetSiblingIndex(Mathf.Max(0, _radarFieldRt.childCount - 2)); // Keep player marker on top
                 _radarBlipPool.Add(img);
             }
         }
 
-        private static Vector2 WorldToRadar(Vector3 worldPos)
+        private static bool ContainsBlipNear(List<RadarBlipData> blips, RadarBlipKind kind, Vector3 pos, float tolerance)
+        {
+            float tolSq = tolerance * tolerance;
+            for (int i = 0; i < blips.Count; i++)
+            {
+                if (blips[i].Kind != kind) continue;
+                Vector3 d = blips[i].WorldPosition - pos;
+                d.y = 0f;
+                if (d.sqrMagnitude <= tolSq) return true;
+            }
+            return false;
+        }
+
+        private static Vector2 WorldToRadarRelative(Vector3 worldPos, Vector3 playerPos, float zoomRangeMeters)
         {
             float half = RadarSizePx * 0.5f - 8f;
-            float nx = Mathf.Clamp(worldPos.x / WorldHalfSpan, -1f, 1f);
-            float nz = Mathf.Clamp(worldPos.z / WorldHalfSpan, -1f, 1f);
+            float span = Mathf.Max(10f, zoomRangeMeters);
+            float nx = Mathf.Clamp((worldPos.x - playerPos.x) / span, -1f, 1f);
+            float nz = Mathf.Clamp((worldPos.z - playerPos.z) / span, -1f, 1f);
             return new Vector2(nx * half, nz * half);
+        }
+
+        private static Vector2 GetBlipSize(RadarBlipKind kind)
+        {
+            switch (kind)
+            {
+                case RadarBlipKind.Roadblock: return new Vector2(12f, 5f);
+                case RadarBlipKind.ShadowTrailTarget: return new Vector2(10f, 10f);
+                case RadarBlipKind.Police:
+                case RadarBlipKind.ContractObjective: return new Vector2(8f, 8f);
+                default: return new Vector2(7f, 7f);
+            }
         }
 
         private static Color GetBlipColor(RadarBlipKind kind)
@@ -786,11 +1221,36 @@ namespace NeonDistrict.UI.Screens
             switch (kind)
             {
                 case RadarBlipKind.Police: return ChineseUiStyleFactory.AccentCrimson;
+                case RadarBlipKind.Roadblock: return new Color(1f, 0.36f, 0.12f, 1f);
+                case RadarBlipKind.SearchZone: return new Color(0.96f, 0.52f, 0.12f, 0.65f);
+                case RadarBlipKind.ShadowTrailTarget: return new Color(1f, 0.78f, 0.12f, 1f);
                 case RadarBlipKind.Safehouse: return ChineseUiStyleFactory.AccentAmber;
                 case RadarBlipKind.Facility: return ChineseUiStyleFactory.AccentEmerald;
                 case RadarBlipKind.ContractObjective: return new Color(1f, 0.85f, 0.15f, 1f);
                 case RadarBlipKind.Vehicle: return new Color(0.75f, 0.85f, 1f, 1f);
                 default: return ChineseUiStyleFactory.AccentCyan;
+            }
+        }
+
+        private static string FormatPursuitPhase(PursuitPhase phase)
+        {
+            switch (phase)
+            {
+                case PursuitPhase.VisualChase: return "视线追捕";
+                case PursuitPhase.AreaSearch: return "区域搜索";
+                case PursuitPhase.Evaded: return "已摆脱追捕";
+                default: return string.Empty;
+            }
+        }
+
+        private static string FormatTargetBehaviorWarning(ShadowTrailTargetBehavior behavior)
+        {
+            switch (behavior)
+            {
+                case ShadowTrailTargetBehavior.Suspicious: return " · 目标起疑";
+                case ShadowTrailTargetBehavior.Rerouting: return " · 目标已变道反跟踪";
+                case ShadowTrailTargetBehavior.Fleeing: return " · 目标加速逃离";
+                default: return string.Empty;
             }
         }
 

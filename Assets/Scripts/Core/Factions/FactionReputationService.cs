@@ -218,6 +218,11 @@ namespace NeonDistrict.Core.Factions
 
         public long CalculateAdjustedPrice(string factionId, long basePrice)
         {
+            return CalculateAdjustedPrice(factionId, basePrice, 0.0);
+        }
+
+        public long CalculateAdjustedPrice(string factionId, long basePrice, double extraPriceDelta)
+        {
             if (basePrice <= 0)
             {
                 return 0;
@@ -225,12 +230,15 @@ namespace NeonDistrict.Core.Factions
 
             string resolved = ResolveFactionId(factionId);
             FactionStanding standing;
-            if (string.IsNullOrEmpty(resolved) || !_standings.TryGetValue(resolved, out standing))
-            {
-                return basePrice;
-            }
+            double baseMultiplier = (!string.IsNullOrEmpty(resolved) && _standings.TryGetValue(resolved, out standing))
+                ? standing.BlackMarketPriceMultiplier
+                : 1.0;
 
-            long adjusted = (long)Math.Round(basePrice * standing.BlackMarketPriceMultiplier, MidpointRounding.AwayFromZero);
+            double effective = baseMultiplier + extraPriceDelta;
+            if (effective < 0.5) effective = 0.5;
+            if (effective > 2.0) effective = 2.0;
+
+            long adjusted = (long)Math.Round(basePrice * effective, MidpointRounding.AwayFromZero);
             return adjusted < 1 ? 1 : adjusted;
         }
 

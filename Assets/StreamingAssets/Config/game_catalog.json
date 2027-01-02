@@ -251,6 +251,32 @@
         "驾驶目标高价载具冲破警方路障",
         "安全屋交车结算"
       ]
+    },
+    {
+      "id": "contract_shadow_trail",
+      "title": "暗线追踪",
+      "description": "调查神秘交易的暗线合约：驾车尾随目标车辆，控制距离避免引起怀疑或跟丢，隐蔽调查获取情报后，自主选择交付雇主或出售给敌对势力并撤离结算。",
+      "factionId": "street_guild",
+      "rivalFactionId": "industrial_syndicate",
+      "minReputation": -10,
+      "depositAmount": 1500,
+      "baseDirtyReward": 4000,
+      "stealthBonusDirty": 0,
+      "assaultBonusDirty": 0,
+      "cleanBonusCash": 6000,
+      "timeLimitSeconds": 420,
+      "repGainOnSuccess": 18,
+      "repLossOnFail": 10,
+      "rivalRepDelta": -10,
+      "forfeitRatioOnAbort": 0.5,
+      "stages": [
+        "接取任务",
+        "驾车尾随",
+        "隐蔽调查",
+        "获取情报",
+        "选择交付对象",
+        "撤离结算"
+      ]
     }
   ],
   "launderChannels": [
@@ -310,6 +336,8 @@
         "launderFeeSurcharge": 0.0,
         "roadblockCount": 0,
         "patrolDensityMultiplier": 1.0,
+        "pedestrianDensityMultiplier": 1.0,
+        "trafficDensityMultiplier": 1.0,
         "restrictedItemIds": []
       },
       {
@@ -320,6 +348,8 @@
         "launderFeeSurcharge": 0.05,
         "roadblockCount": 1,
         "patrolDensityMultiplier": 1.35,
+        "pedestrianDensityMultiplier": 0.75,
+        "trafficDensityMultiplier": 0.80,
         "restrictedItemIds": []
       },
       {
@@ -330,6 +360,8 @@
         "launderFeeSurcharge": 0.10,
         "roadblockCount": 2,
         "patrolDensityMultiplier": 1.75,
+        "pedestrianDensityMultiplier": 0.45,
+        "trafficDensityMultiplier": 0.55,
         "restrictedItemIds": [
           "wpn_ak47",
           "armor_heavy"
@@ -343,6 +375,8 @@
         "launderFeeSurcharge": 0.18,
         "roadblockCount": 4,
         "patrolDensityMultiplier": 2.25,
+        "pedestrianDensityMultiplier": 0.20,
+        "trafficDensityMultiplier": 0.25,
         "restrictedItemIds": [
           "wpn_ak47",
           "armor_heavy",
@@ -429,5 +463,29 @@
       "roadWetnessSmoothness": 0.88,
       "ambientRainVolume": 0.65
     }
-  ]
+  ],
+  "shadowTrail": {
+    "tooCloseDistance": 12.0,
+    "tooFarDistance": 70.0,
+    "optimalMinDistance": 18.0,
+    "optimalMaxDistance": 50.0,
+    "suspicionGainPerSecond": 22.0,
+    "suspicionDecayPerSecond": 10.0,
+    "evasiveSuspicionThreshold": 65.0,
+    "alertFailSuspicionThreshold": 100.0,
+    "loseTargetSeconds": 15.0,
+    "investigationDurationSeconds": 8.0,
+    "employerCleanReward": 6000,
+    "employerDirtyReward": 4000,
+    "employerRepDelta": 18,
+    "employerRivalRepDelta": -10,
+    "employerTradePriceDelta": -0.08,
+    "employerRivalTradePriceDelta": 0.10,
+    "rivalCleanReward": 1500,
+    "rivalDirtyReward": 13500,
+    "rivalEmployerRepDelta": -22,
+    "rivalRepDelta": 20,
+    "rivalEmployerTradePriceDelta": 0.15,
+    "rivalTradePriceDelta": -0.12
+  }
 }

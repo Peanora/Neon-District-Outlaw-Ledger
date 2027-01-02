@@ -90,6 +90,8 @@ namespace NeonDistrict.Core.Models
         VehicleUpgradePurchased = 12,
         VehicleInsuranceClaimed = 13,
         WeatherModeChanged = 14,
+        ShadowTrailChoiceMade = 15,
+        TradePriceModifierChanged = 16,
         Custom = 99
     }
 
@@ -254,10 +256,14 @@ namespace NeonDistrict.Core.Models
         public double LaunderFeeSurcharge { get; set; }
         public int RoadblockCount { get; set; }
         public double PatrolDensityMultiplier { get; set; }
+        public double PedestrianDensityMultiplier { get; set; }
+        public double TrafficDensityMultiplier { get; set; }
         public List<string> RestrictedItemIds { get; set; }
 
         public CityAlertTierConfig()
         {
+            PedestrianDensityMultiplier = 1.0;
+            TrafficDensityMultiplier = 1.0;
             RestrictedItemIds = new List<string>();
         }
     }
@@ -309,6 +315,58 @@ namespace NeonDistrict.Core.Models
         public double AmbientRainVolume { get; set; }
     }
 
+    public sealed class ShadowTrailConfig
+    {
+        public double TooCloseDistance { get; set; }
+        public double TooFarDistance { get; set; }
+        public double OptimalMinDistance { get; set; }
+        public double OptimalMaxDistance { get; set; }
+        public double SuspicionGainPerSecond { get; set; }
+        public double SuspicionDecayPerSecond { get; set; }
+        public double EvasiveSuspicionThreshold { get; set; }
+        public double AlertFailSuspicionThreshold { get; set; }
+        public double LoseTargetSeconds { get; set; }
+        public double InvestigationDurationSeconds { get; set; }
+        public long EmployerCleanReward { get; set; }
+        public long EmployerDirtyReward { get; set; }
+        public int EmployerRepDelta { get; set; }
+        public int EmployerRivalRepDelta { get; set; }
+        public double EmployerTradePriceDelta { get; set; }
+        public double EmployerRivalTradePriceDelta { get; set; }
+        public long RivalCleanReward { get; set; }
+        public long RivalDirtyReward { get; set; }
+        public int RivalEmployerRepDelta { get; set; }
+        public int RivalRepDelta { get; set; }
+        public double RivalEmployerTradePriceDelta { get; set; }
+        public double RivalTradePriceDelta { get; set; }
+
+        public ShadowTrailConfig()
+        {
+            TooCloseDistance = 12.0;
+            TooFarDistance = 70.0;
+            OptimalMinDistance = 18.0;
+            OptimalMaxDistance = 50.0;
+            SuspicionGainPerSecond = 22.0;
+            SuspicionDecayPerSecond = 10.0;
+            EvasiveSuspicionThreshold = 65.0;
+            AlertFailSuspicionThreshold = 100.0;
+            LoseTargetSeconds = 15.0;
+            InvestigationDurationSeconds = 8.0;
+            EmployerCleanReward = 6000;
+            EmployerDirtyReward = 4000;
+            EmployerRepDelta = 18;
+            EmployerRivalRepDelta = -10;
+            EmployerTradePriceDelta = -0.08;
+            EmployerRivalTradePriceDelta = 0.10;
+            RivalCleanReward = 1500;
+            RivalDirtyReward = 13500;
+            RivalEmployerRepDelta = -22;
+            RivalRepDelta = 20;
+            RivalEmployerTradePriceDelta = 0.15;
+            RivalTradePriceDelta = -0.12;
+        }
+    }
+
     public sealed class GameCatalogData
     {
         public int ConfigVersion { get; set; }
@@ -323,6 +381,7 @@ namespace NeonDistrict.Core.Models
         public CityAlertConfig CityAlert { get; set; }
         public List<VehicleUpgradeConfig> VehicleUpgrades { get; set; }
         public List<WeatherPresetConfig> WeatherPresets { get; set; }
+        public ShadowTrailConfig ShadowTrail { get; set; }
 
         public GameCatalogData()
         {
@@ -334,6 +393,7 @@ namespace NeonDistrict.Core.Models
             LaunderChannels = new List<LaunderChannelConfig>();
             VehicleUpgrades = new List<VehicleUpgradeConfig>();
             WeatherPresets = new List<WeatherPresetConfig>();
+            ShadowTrail = new ShadowTrailConfig();
         }
     }
 

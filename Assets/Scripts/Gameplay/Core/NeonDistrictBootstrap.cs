@@ -278,6 +278,11 @@ namespace NeonDistrict.Gameplay.Core
         public DynamicWeatherLightingController WeatherController { get; private set; }
         public CityRoadblockDirector RoadblockDirector { get; private set; }
         public ContractWorldOrchestrator ContractOrchestrator { get; private set; }
+        public NeonDistrictCoverAndLandmarks CoverAndLandmarks { get; private set; }
+        public IReadOnlyList<WorldCoverSpot> CoverSpots => _coverSpots;
+
+        private readonly List<WorldCoverSpot> _coverSpots = new List<WorldCoverSpot>();
+        private Transform _coverSpotsRoot;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetStaticStateForDomainReloadDisabled()
@@ -353,6 +358,9 @@ namespace NeonDistrict.Gameplay.Core
                 && WeatherController != null
                 && RoadblockDirector != null
                 && ContractOrchestrator != null
+                && CoverAndLandmarks != null
+                && CoverAndLandmarks.IsBuilt
+                && _coverSpots.Count > 0
                 && FocusState != null && AudioController != null
                 && PlayerRig.FollowCamera != null && PlayerRig.FollowCamera == Camera.main;
             if (coreReady)
@@ -461,7 +469,7 @@ namespace NeonDistrict.Gameplay.Core
                 RoadblockDirector.Initialize(Catalog, AudioController);
             }
 
-            // 3. ContractWorldOrchestrator (multi-stage contracts including contract_garage_heist)
+            // 3. ContractWorldOrchestrator (multi-stage contracts including contract_garage_heist & shadow_trail)
             if (ContractOrchestrator == null)
             {
                 ContractOrchestrator = GetComponent<ContractWorldOrchestrator>()
@@ -469,6 +477,59 @@ namespace NeonDistrict.Gameplay.Core
                     ?? gameObject.AddComponent<ContractWorldOrchestrator>();
             }
             ContractOrchestrator.BindRoadblockDirector(RoadblockDirector);
+
+            // 4. V2.3 Cover spots & Shadow Trail landmarks
+            EnsureCoverAndLandmarks();
+        }
+
+        private void EnsureCoverAndLandmarks()
+        {
+            Transform worldRoot = WorldResult != null && WorldResult.WorldRoot != null
+                ? WorldResult.WorldRoot.transform
+                : null;
+            CoverAndLandmarks = NeonDistrictCoverAndLandmarks.EnsureInWorld(worldRoot, Catalog);
+
+            for (int i = _coverSpots.Count - 1; i >= 0; i--)
+            {
+                if (_coverSpots[i] == null)
+                {
+                    _coverSpots.RemoveAt(i);
+                }
+            }
+
+            if (_coverSpots.Count > 0 || CoverAndLandmarks == null || CoverAndLandmarks.CoverSpots == null || CoverAndLandmarks.CoverSpots.Count == 0)
+            {
+                return;
+            }
+
+            if (WorldCoverSpot.AllActive != null && WorldCoverSpot.AllActive.Count > 0)
+            {
+                for (int i = 0; i < WorldCoverSpot.AllActive.Count; i++)
+                {
+                    var spot = WorldCoverSpot.AllActive[i];
+                    if (spot != null && spot.gameObject.scene == gameObject.scene && !_coverSpots.Contains(spot))
+                    {
+                        _coverSpots.Add(spot);
+                    }
+                }
+                if (_coverSpots.Count > 0)
+                {
+                    return;
+                }
+            }
+
+            if (_coverSpotsRoot == null)
+            {
+                var rootGo = new GameObject("NeonDistrict_WorldCoverSpots");
+                rootGo.transform.SetParent(worldRoot != null ? worldRoot : transform, false);
+                _coverSpotsRoot = rootGo.transform;
+            }
+
+            var bound = WorldCoverSpot.BindFromMetadata(CoverAndLandmarks.CoverSpots, _coverSpotsRoot);
+            if (bound != null && bound.Count > 0)
+            {
+                _coverSpots.AddRange(bound);
+            }
         }
 
         private static Camera EnsureMainCamera()

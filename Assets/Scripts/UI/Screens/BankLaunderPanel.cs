@@ -78,6 +78,7 @@ namespace NeonDistrict.UI.Screens
         private Transform _channelsRoot;
         private Text _accountsText;
         private Text _alertTaxBannerText;
+        private Text _tradePriceModifierBannerText;
         private Text _transferAmountText;
         private Text _launderQuoteText;
         private Text _ledgerBodyText;
@@ -108,6 +109,7 @@ namespace NeonDistrict.UI.Screens
 
         public string StatusMessage => _statusText != null ? _statusText.text : string.Empty;
         public string DisplayedAlertTaxNotice => _alertTaxBannerText != null ? _alertTaxBannerText.text : string.Empty;
+        public string DisplayedTradePriceModifierSummary => _tradePriceModifierBannerText != null ? _tradePriceModifierBannerText.text : string.Empty;
         public string DisplayedQuoteText => _launderQuoteText != null ? _launderQuoteText.text : string.Empty;
         public string DisplayedLedgerPageText => _ledgerBodyText != null ? _ledgerBodyText.text : string.Empty;
         public string DisplayedPageIndicator => _pageIndicatorText != null ? _pageIndicatorText.text : string.Empty;
@@ -198,6 +200,31 @@ namespace NeonDistrict.UI.Screens
         {
             _channelReadyUnscaledTime.Clear();
             Refresh();
+        }
+
+        public IReadOnlyList<TradePriceModifierState> GetFactionTradePriceModifiers()
+        {
+            var list = new List<TradePriceModifierState>();
+            if (_session == null || _session.Catalog?.Data?.Factions == null) return list;
+
+            var factions = _session.Catalog.Data.Factions;
+            for (int i = 0; i < factions.Count; i++)
+            {
+                string fid = factions[i].Id;
+                string name = factions[i].DisplayName;
+                int rep = 0;
+                double baseMult = 1.0;
+                if (_session.Factions.TryGetStanding(fid, out var st))
+                {
+                    name = st.DisplayName;
+                    rep = st.Reputation;
+                    baseMult = st.BlackMarketPriceMultiplier;
+                }
+                double delta = _session.TradePrices != null ? _session.TradePrices.GetModifierDelta(fid) : 0.0;
+                double eff = _session.TradePrices != null ? _session.TradePrices.GetEffectiveMultiplier(fid) : baseMult;
+                list.Add(new TradePriceModifierState(fid, name, rep, baseMult, delta, eff));
+            }
+            return list;
         }
 
         public LaunderQuote GetCurrentLaunderQuote()
@@ -400,6 +427,7 @@ namespace NeonDistrict.UI.Screens
                 $"现金 ¥{acc.Cash:N0}   |   合法银行 ¥{acc.Bank:N0}   |   未清洗黑钱 ¥{acc.Dirty:N0}   |   托管保证金 ¥{acc.Escrow:N0}   |   总资产 ¥{acc.TotalAssets:N0}";
 
             RefreshAlertTaxBanner();
+            RefreshTradePriceModifierBanner();
 
             _transferAmountText.text = $"当前互转金额：¥{SelectedTransferAmount:N0}";
             _depositBtn.interactable = acc.Cash >= SelectedTransferAmount;
@@ -455,6 +483,34 @@ namespace NeonDistrict.UI.Screens
             }
         }
 
+        private void RefreshTradePriceModifierBanner()
+        {
+            if (_tradePriceModifierBannerText == null || _session == null) return;
+            var mods = GetFactionTradePriceModifiers();
+            if (mods.Count == 0)
+            {
+                _tradePriceModifierBannerText.text = "势力交易价格倍率：平价 1.00x";
+                _tradePriceModifierBannerText.color = ChineseUiStyleFactory.TextSecondary;
+                return;
+            }
+
+            var sb = new StringBuilder("势力交易价格倍率：");
+            bool anyMarkup = false;
+            bool anyDiscount = false;
+            for (int i = 0; i < mods.Count; i++)
+            {
+                if (i > 0) sb.Append("  |  ");
+                sb.Append(mods[i].FormatCompactZh());
+                if (mods[i].IsMarkup) anyMarkup = true;
+                if (mods[i].IsDiscount) anyDiscount = true;
+            }
+
+            _tradePriceModifierBannerText.text = sb.ToString();
+            _tradePriceModifierBannerText.color = anyMarkup
+                ? ChineseUiStyleFactory.AccentAmber
+                : (anyDiscount ? ChineseUiStyleFactory.AccentEmerald : ChineseUiStyleFactory.AccentCyan);
+        }
+
         private void RefreshQuoteDisplay()
         {
             var q = GetCurrentLaunderQuote();
@@ -501,8 +557,9 @@ namespace NeonDistrict.UI.Screens
             {
                 var tx = txs[idx];
                 string feePart = tx.FeeAmount > 0 ? $" (费¥{tx.FeeAmount:N0}/净¥{tx.NetAmount:N0})" : string.Empty;
+                string notePart = !string.IsNullOrWhiteSpace(tx.Note) ? $" · {tx.Note}" : string.Empty;
                 sb.AppendLine(
-                    $"#{tx.SequenceNumber:D3} [{FormatTxType(tx.Type)}·{FormatPurpose(tx.Purpose)}] ¥{tx.Amount:N0}{feePart}  |  余:现¥{tx.CashAfter:N0} 银¥{tx.BankAfter:N0} 黑¥{tx.DirtyAfter:N0}");
+                    $"#{tx.SequenceNumber:D3} [{FormatTxType(tx.Type)}·{FormatPurpose(tx.Purpose)}] ¥{tx.Amount:N0}{feePart}{notePart}  |  余:现¥{tx.CashAfter:N0} 银¥{tx.BankAfter:N0} 黑¥{tx.DirtyAfter:N0}");
             }
 
             _ledgerBodyText.text = sb.ToString().TrimEnd();
@@ -544,6 +601,9 @@ namespace NeonDistrict.UI.Screens
 
             _alertTaxBannerText = ChineseUiStyleFactory.CreateText("AlertTaxBanner", modal, string.Empty, 16, ChineseUiStyleFactory.AccentEmerald, TextAnchor.MiddleLeft, FontStyle.Bold);
             _alertTaxBannerText.gameObject.AddComponent<LayoutElement>().minHeight = 22f;
+
+            _tradePriceModifierBannerText = ChineseUiStyleFactory.CreateText("TradePriceModifierBanner", modal, string.Empty, 14, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft, FontStyle.Bold);
+            _tradePriceModifierBannerText.gameObject.AddComponent<LayoutElement>().minHeight = 20f;
 
             var body = new GameObject("Body", typeof(RectTransform), typeof(HorizontalLayoutGroup));
             body.transform.SetParent(modal, false);

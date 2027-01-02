@@ -30,7 +30,13 @@ namespace NeonDistrict.Editor
         private const string ScenePath = RealisticAssetPaths.SceneAssetPath;
         private const string DuskPath = "Assets/Settings/NeonDistrictDuskSkybox.mat";
         private const string RainPath = "Assets/Settings/NeonDistrictRainSkybox.mat";
+        private const int MaxPrepareRetries = 5;
         private static bool preparing;
+        private static int prepareRetries;
+        private static bool hasStartupSceneSnapshot;
+        private static Scene startupScene;
+        private static bool startupSceneWasEmpty;
+        private static readonly HashSet<EntityId> startupRootEntityIds = new HashSet<EntityId>();
 
         static RealisticAssetCatalogBaker()
         {
@@ -38,6 +44,15 @@ namespace NeonDistrict.Editor
             EditorApplication.update += EnsureCatalogBakedIfNeeded;
             EditorApplication.playModeStateChanged -= OnPlayModeStateChanged;
             EditorApplication.playModeStateChanged += OnPlayModeStateChanged;
+            if (Application.isBatchMode)
+            {
+                EditorApplication.update -= MaintainCleanBatchStartupScene;
+                EditorApplication.update += MaintainCleanBatchStartupScene;
+                EditorApplication.hierarchyChanged -= MaintainCleanBatchStartupScene;
+                EditorApplication.hierarchyChanged += MaintainCleanBatchStartupScene;
+                try { CaptureStartupSceneIfClean(); }
+                catch (System.Exception) { }
+            }
         }
 
         private static void OnPlayModeStateChanged(PlayModeStateChange state)
@@ -51,8 +66,18 @@ namespace NeonDistrict.Editor
         private static void EnsureCatalogBakedIfNeeded()
         {
             if (EditorApplication.isCompiling || EditorApplication.isUpdating) return;
-            EditorApplication.update -= EnsureCatalogBakedIfNeeded;
-            EnsureCatalogBakedIfNeededInternal(allowDuringPlayModeTransition: false);
+            if (EditorApplication.isPlayingOrWillChangePlaymode) return;
+            if (!IsIsolatedProject())
+            {
+                EditorApplication.update -= EnsureCatalogBakedIfNeeded;
+                EnsureCatalogBakedIfNeededInternal(allowDuringPlayModeTransition: false);
+                return;
+            }
+            if (PrepareIsolatedProject() || ++prepareRetries >= MaxPrepareRetries)
+            {
+                EditorApplication.update -= EnsureCatalogBakedIfNeeded;
+                EnsureCatalogBakedIfNeededInternal(allowDuringPlayModeTransition: false);
+            }
         }
 
         private static void EnsureCatalogBakedIfNeededInternal(bool allowDuringPlayModeTransition)
@@ -76,21 +101,28 @@ namespace NeonDistrict.Editor
         {
             if (!Application.isBatchMode || EditorApplication.isPlaying || AssetDatabase.IsAssetImportWorkerProcess())
                 return false;
-            string root = System.Environment.GetEnvironmentVariable("HANSER_UNITY_ISOLATED_PROJECT");
+            string root = System.Environment.GetEnvironmentVariable("HANSER_UNITY_ISOLATED_PROJECT")?.Trim();
+            if (string.IsNullOrWhiteSpace(root))
+                root = System.Environment.GetEnvironmentVariable("TASKFLOW_UNITY_ISOLATED_PROJECT")?.Trim();
             if (string.IsNullOrWhiteSpace(root) || !Path.IsPathFullyQualified(root)) return false;
             var comparison = Application.platform == RuntimePlatform.WindowsEditor
                 ? System.StringComparison.OrdinalIgnoreCase : System.StringComparison.Ordinal;
-            return string.Equals(Path.GetFullPath(Path.Combine(root, "Assets")),
-                Path.GetFullPath(Application.dataPath), comparison);
+            string expected = Path.GetFullPath(Path.Combine(root, "Assets"))
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string actual = Path.GetFullPath(Application.dataPath)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            return string.Equals(expected, actual, comparison);
         }
 
-        internal static void PrepareIsolatedProject()
+        internal static bool PrepareIsolatedProject()
         {
-            if (preparing) return;
+            if (preparing) return false;
             preparing = true;
             try
             {
-                if (!IsIsolatedProject() || !CanBakeScene()) return;
+                CaptureStartupSceneIfClean();
+                CleanStaleUntitledStartupScene();
+                if (!IsIsolatedProject() || !CanBakeScene()) return false;
                 var errors = new List<string>();
                 var catalog = ReadAsset<RealisticAssetCatalog>(CatalogPath, errors);
                 ReadAsset<SceneAsset>(ScenePath, errors);
@@ -114,12 +146,25 @@ namespace NeonDistrict.Editor
 
                 ConfigureSky(dusk, catalog.skyboxPanoramicShader, catalog.duskHdriTexture, 1.08f, 115f);
                 ConfigureSky(rain, catalog.skyboxPanoramicShader, catalog.nightHdriTexture, .9f, 152f);
-                if (!HasSavedBinding()) BakeDistrict(catalog, profile, dusk, rain);
+                bool needsSceneBake = !HasSavedBinding();
+                if (!needsSceneBake)
+                {
+                    try { VerifyScene(profile, dusk, rain); }
+                    catch (System.Exception) { needsSceneBake = true; }
+                }
+                if (needsSceneBake)
+                {
+                    BakeDistrict(catalog, profile, dusk, rain);
+                    VerifyScene(profile, dusk, rain);
+                }
+                CleanStaleUntitledStartupScene();
+                return true;
             }
             catch (System.Exception error)
             {
                 // Import may not have finished yet. Retry on the first idle update, then validate before build.
                 Debug.LogWarning($"[District bake] {error}");
+                return false;
             }
             finally { preparing = false; }
         }
@@ -174,6 +219,7 @@ namespace NeonDistrict.Editor
                 EditorUtility.CopySerialized(draft, catalog);
                 EditorUtility.SetDirty(catalog);
                 AssetDatabase.SaveAssetIfDirty(catalog);
+                AssetDatabase.SaveAssets();
             }
             finally
             {
@@ -266,6 +312,7 @@ namespace NeonDistrict.Editor
         [MenuItem("NeonDistrict/Bake Realistic Asset Catalog")]
         public static RealisticAssetCatalog BakeCatalog()
         {
+            CleanStaleUntitledStartupScene();
             const string catalogPath = RealisticAssetPaths.CatalogAssetPath;
             const string scenePath = RealisticAssetPaths.SceneAssetPath;
             var errors = new List<string>();
@@ -426,6 +473,56 @@ namespace NeonDistrict.Editor
             }
         }
 
+        private static void MaintainCleanBatchStartupScene()
+        {
+            if (!Application.isBatchMode || EditorApplication.isPlayingOrWillChangePlaymode ||
+                EditorApplication.isCompiling || EditorApplication.isUpdating || preparing)
+                return;
+            CaptureStartupSceneIfClean();
+            CleanStaleUntitledStartupScene();
+        }
+
+        private static void CaptureStartupSceneIfClean()
+        {
+            if (!Application.isBatchMode || EditorApplication.isPlayingOrWillChangePlaymode) return;
+            if (hasStartupSceneSnapshot && startupScene.IsValid() && startupScene.isLoaded) return;
+            if (SceneManager.sceneCount != 1) return;
+            var scene = SceneManager.GetSceneAt(0);
+            if (!scene.IsValid() || !scene.isLoaded || !string.IsNullOrEmpty(scene.path) || scene.isDirty) return;
+            RecordStartupScene(scene);
+        }
+
+        private static void RecordStartupScene(Scene scene)
+        {
+            startupScene = scene;
+            startupRootEntityIds.Clear();
+            foreach (var root in scene.GetRootGameObjects())
+                startupRootEntityIds.Add(root.GetEntityId());
+            startupSceneWasEmpty = startupRootEntityIds.Count == 0;
+            hasStartupSceneSnapshot = true;
+        }
+
+        private static void CleanStaleUntitledStartupScene()
+        {
+            if (!Application.isBatchMode || EditorApplication.isPlayingOrWillChangePlaymode || !hasStartupSceneSnapshot)
+                return;
+            if (SceneManager.sceneCount != 1) return;
+            var scene = SceneManager.GetSceneAt(0);
+            if (scene != startupScene || !scene.IsValid() || !scene.isLoaded ||
+                !string.IsNullOrEmpty(scene.path) || !scene.isDirty)
+                return;
+            var roots = scene.GetRootGameObjects();
+            if (roots.Length != startupRootEntityIds.Count) return;
+            for (int i = 0; i < roots.Length; i++)
+                if (!startupRootEntityIds.Contains(roots[i].GetEntityId()))
+                    return;
+
+            var clean = EditorSceneManager.NewScene(
+                startupSceneWasEmpty ? NewSceneSetup.EmptyScene : NewSceneSetup.DefaultGameObjects,
+                NewSceneMode.Single);
+            RecordStartupScene(clean);
+        }
+
         private static bool CanBakeScene()
         {
             for (int i = 0; i < SceneManager.sceneCount; i++)
@@ -464,27 +561,29 @@ namespace NeonDistrict.Editor
                     throw new BuildFailedException($"无法安全烘焙 {ScenePath}");
                 var roots = scene.GetRootGameObjects();
                 var camera = roots.Single(go => go.CompareTag("MainCamera")).GetComponent<Camera>();
-                var world = roots.SingleOrDefault(go => go.name == NeonDistrictWorldBuilder.WorldRootName);
-                if (!world)
-                {
-                    var result = NeonDistrictWorldBuilder.BuildWorld(catalog, destroyExisting: false);
-                    world = result.WorldRoot;
-                    // Initialize creates transient effects. The controller recreates them on startup.
-                    var particles = result.WeatherController.RainParticleSystem;
-                    if (particles) Object.DestroyImmediate(particles.gameObject);
-                    foreach (var source in world.GetComponents<AudioSource>()) Object.DestroyImmediate(source);
-                }
+                foreach (var existing in roots.Where(go => go.name == NeonDistrictWorldBuilder.WorldRootName))
+                    Object.DestroyImmediate(existing);
 
-                var global = roots.SingleOrDefault(go => go.name == NeonDistrictVisualSetup.GlobalVolumeName);
+                var result = NeonDistrictWorldBuilder.BuildWorld(catalog, destroyExisting: false);
+                var world = result.WorldRoot;
+                // Initialize creates transient effects. The controller recreates them on startup.
+                var particles = result.WeatherController.RainParticleSystem;
+                if (particles) Object.DestroyImmediate(particles.gameObject);
+                foreach (var source in world.GetComponents<AudioSource>()) Object.DestroyImmediate(source);
+
+                var global = roots.SingleOrDefault(go => go && go.name == NeonDistrictVisualSetup.GlobalVolumeName);
                 if (global && global.GetComponent<Volume>()) global.transform.SetParent(world.transform, true);
                 var volume = NeonDistrictVisualSetup.ConfigureCamera(camera, world.transform, profile);
                 var weather = world.GetComponent<DynamicWeatherLightingController>();
                 weather.BindVisualEnvironment(volume, NeonDistrictWorldBuilder.GetDistrictProbes(world.transform), dusk, rain);
                 RenderSettings.skybox = dusk;
 
-                var boot = roots.Select(go => go.GetComponent<NeonDistrictBootstrap>()).SingleOrDefault(b => b);
+                var boot = roots.Where(go => go).Select(go => go.GetComponent<NeonDistrictBootstrap>()).SingleOrDefault(b => b);
                 if (!boot) boot = new GameObject(nameof(NeonDistrictBootstrap)).AddComponent<NeonDistrictBootstrap>();
                 boot.BindBakedWorld(world);
+                EditorUtility.SetDirty(volume);
+                EditorUtility.SetDirty(weather);
+                EditorUtility.SetDirty(boot);
                 VerifyRoots(scene, "before save");
                 EditorSceneManager.MarkSceneDirty(scene);
                 if (!EditorSceneManager.SaveScene(scene) || !HasSavedBinding())
@@ -525,7 +624,7 @@ namespace NeonDistrict.Editor
                 VerifyRoots(scene, "reopened");
                 var world = scene.GetRootGameObjects().Single(go => go.name == NeonDistrictWorldBuilder.WorldRootName);
                 var weather = world.GetComponent<DynamicWeatherLightingController>();
-                var volume = world.GetComponentInChildren<Volume>();
+                var volume = world.GetComponentsInChildren<Volume>(true).SingleOrDefault(v => v.isGlobal);
                 if (!weather || !volume || !volume.isGlobal || volume.sharedProfile != profile)
                     throw new BuildFailedException($"{path} 天气或 {NeonDistrictVisualSetup.ProfilePath} 绑定无效");
                 using var data = new SerializedObject(weather);

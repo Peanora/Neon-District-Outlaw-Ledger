@@ -45,6 +45,9 @@ namespace NeonDistrict.Core.Contracts
         public string RivalFactionId { get; internal set; }
         public ContractStage Stage { get; internal set; }
         public GarageHeistStage GarageHeistStage { get; internal set; }
+        public ShadowTrailStage ShadowTrailStage { get; internal set; }
+        public ShadowTrailDeliveryChoice ShadowTrailChoice { get; internal set; }
+        public ShadowTrailContractState ShadowTrail { get; internal set; }
         public ContractApproach Approach { get; internal set; }
         public AccountType DepositAccount { get; internal set; }
         public long LockedDeposit { get; internal set; }
@@ -67,6 +70,9 @@ namespace NeonDistrict.Core.Contracts
                 RivalFactionId = RivalFactionId,
                 Stage = Stage,
                 GarageHeistStage = GarageHeistStage,
+                ShadowTrailStage = ShadowTrailStage,
+                ShadowTrailChoice = ShadowTrailChoice,
+                ShadowTrail = ShadowTrail != null ? ShadowTrail.Clone() : null,
                 Approach = Approach,
                 DepositAccount = DepositAccount,
                 LockedDeposit = LockedDeposit,
@@ -125,6 +131,7 @@ namespace NeonDistrict.Core.Contracts
     public sealed class ContractStateMachine
     {
         public const string GarageHeistContractId = "contract_garage_heist";
+        public const string ShadowTrailContractId = "contract_shadow_trail";
 
         private static readonly Dictionary<string, string> ContractAliases =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -133,7 +140,9 @@ namespace NeonDistrict.Core.Contracts
                 { "IndustrialStronghold", "contract_dock_infiltration" },
                 { "HighWantedBreakout", "contract_alley_intercept" },
                 { "BlackMarketGarageHeist", GarageHeistContractId },
-                { "GarageHeist", GarageHeistContractId }
+                { "GarageHeist", GarageHeistContractId },
+                { "ShadowTrail", ShadowTrailContractId },
+                { "暗线追踪", ShadowTrailContractId }
             };
 
         private readonly ExternalConfigCatalog _catalog;
@@ -141,8 +150,11 @@ namespace NeonDistrict.Core.Contracts
         private readonly FactionReputationService _factionService;
         private readonly VehicleRegistry _vehicleRegistry;
         private readonly DomainEventLog _eventLog;
+        private readonly TradePriceModifierService _tradePriceService;
         private readonly List<ActiveContractState> _history = new List<ActiveContractState>();
         private readonly Dictionary<string, ContractOperationResult> _idempotentOps =
+            new Dictionary<string, ContractOperationResult>(StringComparer.Ordinal);
+        private readonly Dictionary<string, ContractOperationResult> _settledByRunId =
             new Dictionary<string, ContractOperationResult>(StringComparer.Ordinal);
         private ActiveContractState _activeContract;
         private long _nextRunNumber = 1;
@@ -175,7 +187,8 @@ namespace NeonDistrict.Core.Contracts
             AccountLedger ledger,
             FactionReputationService factionService = null,
             VehicleRegistry vehicleRegistry = null,
-            DomainEventLog eventLog = null)
+            DomainEventLog eventLog = null,
+            TradePriceModifierService tradePriceService = null)
         {
             if (catalog == null) throw new ArgumentNullException("catalog");
             if (ledger == null) throw new ArgumentNullException("ledger");
@@ -185,6 +198,7 @@ namespace NeonDistrict.Core.Contracts
             _factionService = factionService;
             _vehicleRegistry = vehicleRegistry;
             _eventLog = eventLog ?? ledger.EventLog;
+            _tradePriceService = tradePriceService;
         }
 
         public static bool IsLegalTransition(ContractStage from, ContractStage to)
@@ -221,6 +235,11 @@ namespace NeonDistrict.Core.Contracts
                 default:
                     return false;
             }
+        }
+
+        public static bool IsLegalShadowTrailTransition(ShadowTrailStage from, ShadowTrailStage to)
+        {
+            return ShadowTrailContractModel.IsLegalTransition(from, to);
         }
 
         public string ResolveContractId(string contractId)
@@ -302,6 +321,7 @@ namespace NeonDistrict.Core.Contracts
                 }
             }
 
+            bool isShadowTrail = IsShadowTrail(cfg.Id);
             _activeContract = new ActiveContractState
             {
                 RunId = "run_" + (_nextRunNumber++).ToString("D6"),
@@ -311,6 +331,16 @@ namespace NeonDistrict.Core.Contracts
                 RivalFactionId = cfg.RivalFactionId,
                 Stage = ContractStage.Preparation,
                 GarageHeistStage = IsGarageHeist(cfg.Id) ? GarageHeistStage.PowerSabotage : GarageHeistStage.None,
+                ShadowTrailStage = isShadowTrail ? ShadowTrailStage.Accepted : ShadowTrailStage.Available,
+                ShadowTrailChoice = ShadowTrailDeliveryChoice.None,
+                ShadowTrail = isShadowTrail
+                    ? new ShadowTrailContractState
+                    {
+                        Stage = ShadowTrailStage.Accepted,
+                        EmployerFactionId = cfg.FactionId,
+                        RivalFactionId = cfg.RivalFactionId
+                    }
+                    : null,
                 Approach = ContractApproach.None,
                 DepositAccount = depositAccount,
                 LockedDeposit = cfg.DepositAmount,
@@ -440,6 +470,288 @@ namespace NeonDistrict.Core.Contracts
             return result;
         }
 
+        public ContractOperationResult AdvanceShadowTrailStage(
+            ShadowTrailStage nextStage,
+            string idempotencyKey,
+            ShadowTrailDeliveryChoice choice = ShadowTrailDeliveryChoice.None)
+        {
+            ContractOperationResult replay;
+            if (!TryCheckIdempotency(idempotencyKey, out replay))
+            {
+                return replay;
+            }
+
+            ContractOperationResult activeCheck = ValidateActiveContract(ShadowTrailContractId);
+            if (activeCheck != null)
+            {
+                return activeCheck;
+            }
+
+            if (nextStage == ShadowTrailStage.Available || nextStage == ShadowTrailStage.Accepted ||
+                nextStage == ShadowTrailStage.Failed || nextStage == ShadowTrailStage.Aborted)
+            {
+                return ContractOperationResult.Failure(
+                    ContractErrors.InvalidStageTransition,
+                    "Illegal shadow trail stage transition target: " + nextStage + ".");
+            }
+
+            ShadowTrailStage currentStage = _activeContract.ShadowTrailStage;
+            if (!IsLegalShadowTrailTransition(currentStage, nextStage))
+            {
+                return ContractOperationResult.Failure(
+                    ContractErrors.InvalidStageTransition,
+                    "Illegal shadow trail transition from " + currentStage + " to " + nextStage + ".");
+            }
+
+            if (nextStage == ShadowTrailStage.Completed)
+            {
+                return SettleShadowTrail(_activeContract.RunId, idempotencyKey);
+            }
+
+            if (nextStage == ShadowTrailStage.Extracting)
+            {
+                ShadowTrailDeliveryChoice resolvedChoice = choice != ShadowTrailDeliveryChoice.None
+                    ? choice
+                    : _activeContract.ShadowTrailChoice;
+                if (resolvedChoice != ShadowTrailDeliveryChoice.DeliverToEmployer &&
+                    resolvedChoice != ShadowTrailDeliveryChoice.SellToRival)
+                {
+                    return ContractOperationResult.Failure(
+                        ContractErrors.InvalidApproach,
+                        "ShadowTrail requires DeliverToEmployer or SellToRival choice before Extracting.");
+                }
+                _activeContract.ShadowTrailChoice = resolvedChoice;
+                if (_activeContract.ShadowTrail != null)
+                {
+                    _activeContract.ShadowTrail.DeliveryChoice = resolvedChoice;
+                }
+            }
+
+            ContractStage prevStage = _activeContract.Stage;
+            ContractStage mappedStage = MapFromShadowTrailStage(nextStage);
+            _activeContract.Stage = mappedStage;
+            _activeContract.ShadowTrailStage = nextStage;
+            if (_activeContract.ShadowTrail != null)
+            {
+                _activeContract.ShadowTrail.Stage = nextStage;
+                if (nextStage == ShadowTrailStage.IntelAcquired)
+                {
+                    _activeContract.ShadowTrail.IntelAcquired = true;
+                    _activeContract.ShadowTrail.InvestigationProgress = 1.0;
+                }
+            }
+
+            LogStageEvent(_activeContract, prevStage, mappedStage, idempotencyKey, "ShadowTrail:" + nextStage);
+            var result = ContractOperationResult.Success(_activeContract);
+            _idempotentOps[idempotencyKey] = result;
+            return result;
+        }
+
+        public ContractOperationResult ChooseShadowTrailDelivery(
+            ShadowTrailDeliveryChoice choice,
+            string idempotencyKey)
+        {
+            return AdvanceShadowTrailStage(ShadowTrailStage.Extracting, idempotencyKey, choice);
+        }
+
+        public ContractOperationResult SettleShadowTrail(string runId, string idempotencyKey)
+        {
+            ContractOperationResult replay;
+            if (!TryCheckIdempotency(idempotencyKey, out replay))
+            {
+                return replay;
+            }
+
+            if (!string.IsNullOrWhiteSpace(runId))
+            {
+                ContractOperationResult alreadySettled;
+                if (_settledByRunId.TryGetValue(runId, out alreadySettled))
+                {
+                    var replayResult = ContractOperationResult.Success(alreadySettled.Contract, true);
+                    _idempotentOps[idempotencyKey] = replayResult;
+                    return replayResult;
+                }
+            }
+
+            ContractOperationResult activeCheck = ValidateActiveContract(ShadowTrailContractId);
+            if (activeCheck != null)
+            {
+                return activeCheck;
+            }
+
+            if (!string.IsNullOrWhiteSpace(runId) &&
+                !string.Equals(_activeContract.RunId, runId, StringComparison.Ordinal))
+            {
+                return ContractOperationResult.Failure(
+                    ContractErrors.ContractMismatch,
+                    "Active shadow trail runId is " + _activeContract.RunId + ", not " + runId + ".");
+            }
+
+            if (_activeContract.RewardClaimed)
+            {
+                return ContractOperationResult.Failure(
+                    ContractErrors.RewardAlreadyClaimed,
+                    "Contract reward has already been claimed.");
+            }
+
+            if (_activeContract.ShadowTrailStage != ShadowTrailStage.Extracting)
+            {
+                return ContractOperationResult.Failure(
+                    ContractErrors.InvalidStageTransition,
+                    "ShadowTrail must be in Extracting stage before settlement. Current stage: " + _activeContract.ShadowTrailStage);
+            }
+
+            ShadowTrailDeliveryChoice choice = _activeContract.ShadowTrailChoice;
+            if (choice != ShadowTrailDeliveryChoice.DeliverToEmployer &&
+                choice != ShadowTrailDeliveryChoice.SellToRival)
+            {
+                return ContractOperationResult.Failure(
+                    ContractErrors.InvalidApproach,
+                    "ShadowTrail requires a valid delivery choice before settlement.");
+            }
+
+            ContractConfig cfg = _catalog.GetContract(_activeContract.ContractId);
+            ShadowTrailConfig stCfg = (_catalog.Data != null && _catalog.Data.ShadowTrail != null)
+                ? _catalog.Data.ShadowTrail
+                : new ShadowTrailConfig();
+
+            string ledgerScopeKey = "shadow_trail:" + _activeContract.RunId;
+
+            if (_activeContract.LockedDeposit > 0 && !_activeContract.EscrowSettled)
+            {
+                LedgerResult refundRes = _ledger.RefundEscrow(
+                    _activeContract.DepositAccount,
+                    _activeContract.LockedDeposit,
+                    ledgerScopeKey + ":refund",
+                    "Refund contract deposit for " + cfg.Id);
+                if (!refundRes.Ok)
+                {
+                    return ContractOperationResult.Failure(refundRes.ErrorCode, refundRes.ErrorMessage);
+                }
+                _activeContract.DepositRefunded = _activeContract.LockedDeposit;
+                _activeContract.EscrowSettled = true;
+            }
+
+            bool toEmployer = choice == ShadowTrailDeliveryChoice.DeliverToEmployer;
+            long dirtyPayout = toEmployer ? stCfg.EmployerDirtyReward : stCfg.RivalDirtyReward;
+            long cleanPayout = toEmployer ? stCfg.EmployerCleanReward : stCfg.RivalCleanReward;
+            int employerRepDelta = toEmployer ? stCfg.EmployerRepDelta : stCfg.RivalEmployerRepDelta;
+            int rivalRepDelta = toEmployer ? stCfg.EmployerRivalRepDelta : stCfg.RivalRepDelta;
+            double employerPriceDelta = toEmployer ? stCfg.EmployerTradePriceDelta : stCfg.RivalEmployerTradePriceDelta;
+            double rivalPriceDelta = toEmployer ? stCfg.EmployerRivalTradePriceDelta : stCfg.RivalTradePriceDelta;
+
+            if (dirtyPayout > 0)
+            {
+                LedgerResult dirtyRes = _ledger.RecordIncome(
+                    AccountType.Dirty,
+                    dirtyPayout,
+                    TransactionPurpose.ContractReward,
+                    ledgerScopeKey + ":dirty",
+                    "ShadowTrail dirty payout (" + choice + ")");
+                if (!dirtyRes.Ok)
+                {
+                    return ContractOperationResult.Failure(dirtyRes.ErrorCode, dirtyRes.ErrorMessage);
+                }
+                _activeContract.DirtyRewardPaid = dirtyPayout;
+            }
+
+            if (cleanPayout > 0)
+            {
+                LedgerResult cleanRes = _ledger.RecordIncome(
+                    AccountType.Cash,
+                    cleanPayout,
+                    TransactionPurpose.ContractReward,
+                    ledgerScopeKey + ":clean",
+                    "ShadowTrail clean payout (" + choice + ")");
+                if (!cleanRes.Ok)
+                {
+                    return ContractOperationResult.Failure(cleanRes.ErrorCode, cleanRes.ErrorMessage);
+                }
+                _activeContract.CleanRewardPaid = cleanPayout;
+            }
+
+            if (_factionService != null)
+            {
+                if (!string.IsNullOrEmpty(cfg.FactionId) && employerRepDelta != 0)
+                {
+                    _factionService.ApplyReputationDelta(cfg.FactionId, employerRepDelta, "ShadowTrail:" + choice);
+                }
+                if (!string.IsNullOrEmpty(cfg.RivalFactionId) && rivalRepDelta != 0)
+                {
+                    _factionService.ApplyReputationDelta(cfg.RivalFactionId, rivalRepDelta, "ShadowTrail:" + choice);
+                }
+            }
+
+            if (_tradePriceService != null)
+            {
+                if (!string.IsNullOrEmpty(cfg.FactionId) && Math.Abs(employerPriceDelta) > 0.0001)
+                {
+                    _tradePriceService.ApplyModifier(
+                        cfg.FactionId,
+                        employerPriceDelta,
+                        "ShadowTrail:" + choice,
+                        _activeContract.RunId,
+                        ledgerScopeKey + ":price_employer");
+                }
+                if (!string.IsNullOrEmpty(cfg.RivalFactionId) && Math.Abs(rivalPriceDelta) > 0.0001)
+                {
+                    _tradePriceService.ApplyModifier(
+                        cfg.RivalFactionId,
+                        rivalPriceDelta,
+                        "ShadowTrail:" + choice,
+                        _activeContract.RunId,
+                        ledgerScopeKey + ":price_rival");
+                }
+            }
+
+            if (_eventLog != null)
+            {
+                var choiceMeta = new Dictionary<string, string>
+                {
+                    { "runId", _activeContract.RunId },
+                    { "contractId", _activeContract.ContractId },
+                    { "choice", choice.ToString() },
+                    { "cleanReward", cleanPayout.ToString() },
+                    { "dirtyReward", dirtyPayout.ToString() }
+                };
+                _eventLog.Append(
+                    DomainEventType.ShadowTrailChoiceMade,
+                    _activeContract.ContractId,
+                    ledgerScopeKey + ":choice",
+                    null,
+                    null,
+                    TransactionPurpose.ContractReward,
+                    cleanPayout + dirtyPayout,
+                    0,
+                    0,
+                    string.Empty,
+                    "ShadowTrail:" + choice,
+                    choiceMeta);
+            }
+
+            ContractStage prev = _activeContract.Stage;
+            _activeContract.RewardClaimed = true;
+            _activeContract.Stage = ContractStage.Completed;
+            _activeContract.ShadowTrailStage = ShadowTrailStage.Completed;
+            if (_activeContract.ShadowTrail != null)
+            {
+                _activeContract.ShadowTrail.Stage = ShadowTrailStage.Completed;
+            }
+            LogStageEvent(_activeContract, prev, ContractStage.Completed, idempotencyKey, "SettleShadowTrail:" + choice);
+
+            ActiveContractState finalized = _activeContract;
+            _history.Add(finalized);
+            _activeContract = null;
+
+            var result = ContractOperationResult.Success(finalized);
+            _idempotentOps[idempotencyKey] = result;
+            if (!string.IsNullOrEmpty(finalized.RunId))
+            {
+                _settledByRunId[finalized.RunId] = result;
+            }
+            return result;
+        }
+
         public ContractOperationResult FailContractVehicleDestroyed(string targetVehicleId, string idempotencyKey)
         {
             ContractOperationResult replay;
@@ -492,6 +804,11 @@ namespace NeonDistrict.Core.Contracts
             if (activeCheck != null)
             {
                 return activeCheck;
+            }
+
+            if (IsShadowTrail(_activeContract.ContractId))
+            {
+                return SettleShadowTrail(_activeContract.RunId, idempotencyKey);
             }
 
             if (_activeContract.RewardClaimed)
@@ -584,6 +901,10 @@ namespace NeonDistrict.Core.Contracts
 
             var result = ContractOperationResult.Success(finalized);
             _idempotentOps[idempotencyKey] = result;
+            if (!string.IsNullOrEmpty(finalized.RunId))
+            {
+                _settledByRunId[finalized.RunId] = result;
+            }
             return result;
         }
 
@@ -683,6 +1004,7 @@ namespace NeonDistrict.Core.Contracts
             ContractStage prev = _activeContract.Stage;
             _activeContract.Stage = targetStage;
             SyncGarageHeistStage(_activeContract);
+            SyncShadowTrailTerminalStage(_activeContract, targetStage, reason);
             LogStageEvent(_activeContract, prev, targetStage, idempotencyKey, reason);
 
             ActiveContractState finalized = _activeContract;
@@ -755,6 +1077,11 @@ namespace NeonDistrict.Core.Contracts
             {
                 meta["garageHeistStage"] = state.GarageHeistStage.ToString();
             }
+            if (IsShadowTrail(state.ContractId))
+            {
+                meta["shadowTrailStage"] = state.ShadowTrailStage.ToString();
+                meta["shadowTrailChoice"] = state.ShadowTrailChoice.ToString();
+            }
             _eventLog.Append(
                 DomainEventType.ContractStageChanged,
                 state.ContractId,
@@ -773,6 +1100,45 @@ namespace NeonDistrict.Core.Contracts
         private static bool IsGarageHeist(string contractId)
         {
             return string.Equals(contractId, GarageHeistContractId, StringComparison.Ordinal);
+        }
+
+        private static bool IsShadowTrail(string contractId)
+        {
+            return string.Equals(contractId, ShadowTrailContractId, StringComparison.Ordinal);
+        }
+
+        private static void SyncShadowTrailTerminalStage(ActiveContractState state, ContractStage targetStage, string reason)
+        {
+            if (state == null || !IsShadowTrail(state.ContractId))
+            {
+                return;
+            }
+            ShadowTrailStage terminal = targetStage == ContractStage.Aborted
+                ? ShadowTrailStage.Aborted
+                : ShadowTrailStage.Failed;
+            state.ShadowTrailStage = terminal;
+            if (state.ShadowTrail != null)
+            {
+                state.ShadowTrail.Stage = terminal;
+                state.ShadowTrail.FailReason = reason ?? string.Empty;
+            }
+        }
+
+        private static ContractStage MapFromShadowTrailStage(ShadowTrailStage stage)
+        {
+            switch (stage)
+            {
+                case ShadowTrailStage.Accepted: return ContractStage.Preparation;
+                case ShadowTrailStage.Tailing:
+                case ShadowTrailStage.StealthInvestigate:
+                case ShadowTrailStage.IntelAcquired: return ContractStage.Execution;
+                case ShadowTrailStage.ChoicePending: return ContractStage.Escape;
+                case ShadowTrailStage.Extracting: return ContractStage.Settlement;
+                case ShadowTrailStage.Completed: return ContractStage.Completed;
+                case ShadowTrailStage.Failed: return ContractStage.Failed;
+                case ShadowTrailStage.Aborted: return ContractStage.Aborted;
+                default: return ContractStage.Inactive;
+            }
         }
 
         private static void SyncGarageHeistStage(ActiveContractState state)

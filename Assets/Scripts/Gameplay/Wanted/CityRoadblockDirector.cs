@@ -117,6 +117,51 @@ namespace NeonDistrict.Gameplay.Wanted
             _audioController = audioController;
             _wantedDirector = wantedDirector;
             EnsureRootAndMaterials();
+            if (_wantedDirector != null)
+            {
+                _wantedDirector.BindRoadblockDirector(this);
+            }
+        }
+
+        public List<Vector3> GetActiveRoadblockPositions()
+        {
+            var positions = new List<Vector3>(_roadblocks.Count);
+            for (int i = 0; i < _roadblocks.Count; i++)
+            {
+                var node = _roadblocks[i];
+                if (node != null && !node.IsBreached && node.RootObject != null)
+                {
+                    positions.Add(node.Position);
+                }
+            }
+            return positions;
+        }
+
+        public bool TryGetNearestRoadblockAhead(Vector3 origin, Vector3 direction, float maxDistance, out Vector3 roadblockPos)
+        {
+            roadblockPos = Vector3.zero;
+            Vector3 flatDir = new Vector3(direction.x, 0f, direction.z);
+            if (flatDir.sqrMagnitude < 0.001f) return false;
+            flatDir.Normalize();
+
+            float bestDist = maxDistance > 0f ? maxDistance : float.PositiveInfinity;
+            bool found = false;
+            for (int i = 0; i < _roadblocks.Count; i++)
+            {
+                var node = _roadblocks[i];
+                if (node == null || node.IsBreached || node.RootObject == null) continue;
+                Vector3 toNode = node.Position - origin;
+                toNode.y = 0f;
+                float dist = toNode.magnitude;
+                if (dist < 1f || dist > bestDist) continue;
+                if (Vector3.Dot(toNode / dist, flatDir) >= 0.35f)
+                {
+                    bestDist = dist;
+                    roadblockPos = node.Position;
+                    found = true;
+                }
+            }
+            return found;
         }
 
         public void ApplyAlertState(CityAlertState state)

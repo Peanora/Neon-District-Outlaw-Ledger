@@ -48,6 +48,7 @@ namespace NeonDistrict.UI.Screens
         private Transform _armorsRoot;
         private Text _headerSummaryText;
         private Text _alertRestrictionBannerText;
+        private Text _tradePriceBannerText;
         private Text _statusText;
         private Button _payCashButton;
         private Button _payBankButton;
@@ -67,6 +68,7 @@ namespace NeonDistrict.UI.Screens
         public AccountType SelectedPaymentAccount { get; private set; } = AccountType.Cash;
         public string StatusMessage => _statusText != null ? _statusText.text : string.Empty;
         public string DisplayedAlertRestrictionNotice => _alertRestrictionBannerText != null ? _alertRestrictionBannerText.text : string.Empty;
+        public string DisplayedTradePriceModifierSummary => _tradePriceBannerText != null ? _tradePriceBannerText.text : string.Empty;
         public bool LastOperationWasReplay { get; private set; }
 
         public event Action<string> OnWeaponEquipped;
@@ -116,22 +118,59 @@ namespace NeonDistrict.UI.Screens
             Refresh();
         }
 
+        public TradePriceModifierState GetCurrentTradePriceModifierState(string factionId = null)
+        {
+            string targetId = string.IsNullOrWhiteSpace(factionId) ? SelectedFactionId : factionId;
+            if (_session == null || string.IsNullOrWhiteSpace(targetId))
+            {
+                return new TradePriceModifierState(targetId, targetId, 0, 1.0, 0.0, 1.0);
+            }
+
+            string displayName = targetId;
+            int rep = 0;
+            double baseMult = 1.0;
+            if (_session.Factions.TryGetStanding(targetId, out var st))
+            {
+                displayName = st.DisplayName;
+                rep = st.Reputation;
+                baseMult = st.BlackMarketPriceMultiplier;
+            }
+
+            double delta = _session.TradePrices != null ? _session.TradePrices.GetModifierDelta(targetId) : 0.0;
+            double eff = _session.TradePrices != null ? _session.TradePrices.GetEffectiveMultiplier(targetId) : baseMult;
+            string reason = string.Empty;
+            if (_session.TradePrices != null)
+            {
+                var mods = _session.TradePrices.GetAllModifiers();
+                for (int i = 0; i < mods.Count; i++)
+                {
+                    if (string.Equals(mods[i].FactionId, targetId, StringComparison.Ordinal))
+                    {
+                        reason = mods[i].SourceReason;
+                        break;
+                    }
+                }
+            }
+
+            return new TradePriceModifierState(targetId, displayName, rep, baseMult, delta, eff, reason);
+        }
+
         public long GetAdjustedWeaponPrice(string weaponId)
         {
             if (_session == null || !_session.Catalog.TryGetWeapon(weaponId, out var cfg)) return 0;
-            return _session.Factions.CalculateAdjustedPrice(SelectedFactionId, cfg.Price);
+            return _session.CalculateTradePrice(SelectedFactionId, cfg.Price);
         }
 
         public long GetAdjustedAmmoPrice(string weaponId)
         {
             if (_session == null || !_session.Catalog.TryGetWeapon(weaponId, out var cfg)) return 0;
-            return _session.Factions.CalculateAdjustedPrice(SelectedFactionId, cfg.AmmoPricePerMag);
+            return _session.CalculateTradePrice(SelectedFactionId, cfg.AmmoPricePerMag);
         }
 
         public long GetAdjustedArmorPrice(string armorId)
         {
             if (_session == null || !_session.Catalog.TryGetArmorItem(armorId, out var cfg)) return 0;
-            return _session.Factions.CalculateAdjustedPrice(SelectedFactionId, cfg.Price);
+            return _session.CalculateTradePrice(SelectedFactionId, cfg.Price);
         }
 
         public Button GetWeaponBuyButton(string weaponId) => FindWeaponRow(weaponId)?.BuyButton;
@@ -166,6 +205,7 @@ namespace NeonDistrict.UI.Screens
             }
 
             long price = GetAdjustedWeaponPrice(weaponId);
+            var priceState = GetCurrentTradePriceModifierState(SelectedFactionId);
             string key = string.IsNullOrWhiteSpace(idempotencyKey)
                 ? ResolveBurstIdempotencyKey($"buy_wpn:{weaponId}:{SelectedFactionId}:{SelectedPaymentAccount}")
                 : idempotencyKey;
@@ -175,7 +215,7 @@ namespace NeonDistrict.UI.Screens
                 price,
                 TransactionPurpose.WeaponPurchase,
                 key,
-                $"BlackMarket buy weapon {weaponId} via {SelectedFactionId}");
+                $"黑市购枪 {cfg.DisplayName} [{priceState.FactionDisplayName} {priceState.EffectiveMultiplier:F2}x/{priceState.FormatDeltaTagZh()}]");
             LastOperationWasReplay = res.IsIdempotentReplay;
 
             if (res.Ok)
@@ -185,7 +225,7 @@ namespace NeonDistrict.UI.Screens
                     int initReserve = cfg.MagazineSize > 0 ? Math.Min(cfg.MagazineSize * 2, cfg.MaxReserveAmmo) : 0;
                     _session.Combat.EquipWeapon(cfg, cfg.MagazineSize, initReserve);
                 }
-                SetStatus($"已解锁武器 [{cfg.DisplayName}]，实付 ¥{price:N0}。", ChineseUiStyleFactory.AccentEmerald);
+                SetStatus($"已解锁武器 [{cfg.DisplayName}]，实付 ¥{price:N0}（{priceState.FactionDisplayName} {priceState.EffectiveMultiplier:F2}x）。", ChineseUiStyleFactory.AccentEmerald);
                 OnItemPurchased?.Invoke(weaponId, price);
             }
             else
@@ -233,6 +273,7 @@ namespace NeonDistrict.UI.Screens
             }
 
             long price = GetAdjustedAmmoPrice(weaponId);
+            var priceState = GetCurrentTradePriceModifierState(SelectedFactionId);
             string key = string.IsNullOrWhiteSpace(idempotencyKey)
                 ? ResolveBurstIdempotencyKey($"buy_ammo:{weaponId}:{slot.ReserveAmmo}:{SelectedFactionId}")
                 : idempotencyKey;
@@ -242,7 +283,7 @@ namespace NeonDistrict.UI.Screens
                 price,
                 TransactionPurpose.AmmoPurchase,
                 key,
-                $"BlackMarket buy ammo {weaponId} via {SelectedFactionId}");
+                $"黑市购弹 {cfg.DisplayName} [{priceState.FactionDisplayName} {priceState.EffectiveMultiplier:F2}x/{priceState.FormatDeltaTagZh()}]");
             LastOperationWasReplay = res.IsIdempotentReplay;
 
             if (res.Ok)
@@ -252,7 +293,7 @@ namespace NeonDistrict.UI.Screens
                 {
                     added = _session.Combat.AddReserveAmmo(slot.SlotIndex, cfg.MagazineSize);
                 }
-                SetStatus($"已补充 [{cfg.DisplayName}] 备弹 +{added} 发，实付 ¥{price:N0}。", ChineseUiStyleFactory.AccentEmerald);
+                SetStatus($"已补充 [{cfg.DisplayName}] 备弹 +{added} 发，实付 ¥{price:N0}（{priceState.FactionDisplayName} {priceState.EffectiveMultiplier:F2}x）。", ChineseUiStyleFactory.AccentEmerald);
                 OnItemPurchased?.Invoke(weaponId + ":ammo", price);
             }
             else
@@ -280,6 +321,7 @@ namespace NeonDistrict.UI.Screens
             }
 
             long price = GetAdjustedArmorPrice(armorId);
+            var priceState = GetCurrentTradePriceModifierState(SelectedFactionId);
             string key = string.IsNullOrWhiteSpace(idempotencyKey)
                 ? ResolveBurstIdempotencyKey($"buy_armor:{armorId}:{_session.Combat.Armor}:{SelectedFactionId}")
                 : idempotencyKey;
@@ -289,7 +331,7 @@ namespace NeonDistrict.UI.Screens
                 price,
                 TransactionPurpose.ArmorPurchase,
                 key,
-                $"BlackMarket buy armor {armorId} via {SelectedFactionId}");
+                $"黑市购甲 {cfg.DisplayName} [{priceState.FactionDisplayName} {priceState.EffectiveMultiplier:F2}x/{priceState.FormatDeltaTagZh()}]");
             LastOperationWasReplay = res.IsIdempotentReplay;
 
             if (res.Ok)
@@ -298,7 +340,7 @@ namespace NeonDistrict.UI.Screens
                 {
                     _session.Combat.RestoreArmor(cfg.ArmorRestore);
                 }
-                SetStatus($"已购入 [{cfg.DisplayName}]，护甲恢复至 {_session.Combat.Armor}/{_session.Combat.MaxArmor}，实付 ¥{price:N0}。", ChineseUiStyleFactory.AccentEmerald);
+                SetStatus($"已购入 [{cfg.DisplayName}]，护甲恢复至 {_session.Combat.Armor}/{_session.Combat.MaxArmor}，实付 ¥{price:N0}（{priceState.FactionDisplayName} {priceState.EffectiveMultiplier:F2}x）。", ChineseUiStyleFactory.AccentEmerald);
                 OnItemPurchased?.Invoke(armorId, price);
             }
             else
@@ -346,6 +388,20 @@ namespace NeonDistrict.UI.Screens
                 }
             }
 
+            if (_tradePriceBannerText != null)
+            {
+                var modState = GetCurrentTradePriceModifierState(SelectedFactionId);
+                int contractPct = Mathf.RoundToInt((float)(modState.ContractModifierDelta * 100.0));
+                string contractPart = contractPct != 0
+                    ? $" · 合约影响 {(contractPct > 0 ? "+" : string.Empty)}{contractPct}%"
+                    : string.Empty;
+                _tradePriceBannerText.text =
+                    $"交易价格倍率【{modState.FactionDisplayName}】：{modState.EffectiveMultiplier:F2}x（{modState.FormatDeltaTagZh()} · 声望基础 {modState.BaseFactionMultiplier:F2}x{contractPart}）";
+                _tradePriceBannerText.color = modState.IsDiscount
+                    ? ChineseUiStyleFactory.AccentEmerald
+                    : (modState.IsMarkup ? ChineseUiStyleFactory.AccentCrimson : ChineseUiStyleFactory.AccentCyan);
+            }
+
             ChineseUiStyleFactory.UpdateToggleVisual(_payCashButton, SelectedPaymentAccount == AccountType.Cash);
             ChineseUiStyleFactory.UpdateToggleVisual(_payBankButton, SelectedPaymentAccount == AccountType.Bank);
             ChineseUiStyleFactory.UpdateToggleVisual(_payDirtyButton, SelectedPaymentAccount == AccountType.Dirty);
@@ -358,15 +414,16 @@ namespace NeonDistrict.UI.Screens
                 bool selected = string.Equals(SelectedFactionId, row.FactionId, StringComparison.Ordinal);
                 ChineseUiStyleFactory.UpdateToggleVisual(row.SelectButton, selected);
 
-                string priceTag = st.BlackMarketPriceMultiplier < 1.0
-                    ? $"<color=#10B981>折扣 -{Mathf.RoundToInt((float)(st.DiscountRate * 100.0))}%</color>"
-                    : (st.BlackMarketPriceMultiplier > 1.0
-                        ? $"<color=#EF4444>溢价 +{Mathf.RoundToInt((float)((st.BlackMarketPriceMultiplier - 1.0) * 100.0))}%</color>"
+                var modState = GetCurrentTradePriceModifierState(row.FactionId);
+                string priceTag = modState.IsDiscount
+                    ? $"<color=#10B981>{modState.FormatDeltaTagZh()}</color>"
+                    : (modState.IsMarkup
+                        ? $"<color=#EF4444>{modState.FormatDeltaTagZh()}</color>"
                         : "平价 100%");
 
                 row.InfoText.text =
                     $"<b>{st.DisplayName}</b>  声望 {st.Reputation:+#;-#;0}  |  {FormatHostility(st.HostilityLevel)}\n" +
-                    $"黑市物价倍率：{st.BlackMarketPriceMultiplier:F2}x ({priceTag})  |  已解锁合约 {st.UnlockedContractIds.Count} 项";
+                    $"实时交易倍率：{modState.EffectiveMultiplier:F2}x ({priceTag})  |  已解锁合约 {st.UnlockedContractIds.Count} 项";
             }
 
             // Weapons
@@ -476,6 +533,9 @@ namespace NeonDistrict.UI.Screens
 
             _alertRestrictionBannerText = ChineseUiStyleFactory.CreateText("AlertRestrictionBanner", modal, string.Empty, 16, ChineseUiStyleFactory.AccentEmerald, TextAnchor.MiddleLeft, FontStyle.Bold);
             _alertRestrictionBannerText.gameObject.AddComponent<LayoutElement>().minHeight = 20f;
+
+            _tradePriceBannerText = ChineseUiStyleFactory.CreateText("TradePriceModifierBanner", modal, string.Empty, 15, ChineseUiStyleFactory.AccentCyan, TextAnchor.MiddleLeft, FontStyle.Bold);
+            _tradePriceBannerText.gameObject.AddComponent<LayoutElement>().minHeight = 20f;
 
             var body = new GameObject("Body", typeof(RectTransform), typeof(HorizontalLayoutGroup));
             body.transform.SetParent(modal, false);

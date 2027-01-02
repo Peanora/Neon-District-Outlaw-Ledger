@@ -561,7 +561,42 @@ namespace NeonDistrict.Core.Config
                 data.WeatherPresets.AddRange(CreateDefaultWeatherPresets());
             }
 
+            Dictionary<string, object> shadowTrailObj = GetOptionalObject(root, "shadowTrail");
+            data.ShadowTrail = shadowTrailObj != null
+                ? ParseShadowTrailConfig(shadowTrailObj)
+                : new ShadowTrailConfig();
+
             return data;
+        }
+
+        private static ShadowTrailConfig ParseShadowTrailConfig(Dictionary<string, object> obj)
+        {
+            var defaults = new ShadowTrailConfig();
+            return new ShadowTrailConfig
+            {
+                TooCloseDistance = GetDouble(obj, "tooCloseDistance", defaults.TooCloseDistance),
+                TooFarDistance = GetDouble(obj, "tooFarDistance", defaults.TooFarDistance),
+                OptimalMinDistance = GetDouble(obj, "optimalMinDistance", defaults.OptimalMinDistance),
+                OptimalMaxDistance = GetDouble(obj, "optimalMaxDistance", defaults.OptimalMaxDistance),
+                SuspicionGainPerSecond = GetDouble(obj, "suspicionGainPerSecond", defaults.SuspicionGainPerSecond),
+                SuspicionDecayPerSecond = GetDouble(obj, "suspicionDecayPerSecond", defaults.SuspicionDecayPerSecond),
+                EvasiveSuspicionThreshold = GetDouble(obj, "evasiveSuspicionThreshold", defaults.EvasiveSuspicionThreshold),
+                AlertFailSuspicionThreshold = GetDouble(obj, "alertFailSuspicionThreshold", defaults.AlertFailSuspicionThreshold),
+                LoseTargetSeconds = GetDouble(obj, "loseTargetSeconds", defaults.LoseTargetSeconds),
+                InvestigationDurationSeconds = GetDouble(obj, "investigationDurationSeconds", defaults.InvestigationDurationSeconds),
+                EmployerCleanReward = GetLong(obj, "employerCleanReward", defaults.EmployerCleanReward),
+                EmployerDirtyReward = GetLong(obj, "employerDirtyReward", defaults.EmployerDirtyReward),
+                EmployerRepDelta = GetInt(obj, "employerRepDelta", defaults.EmployerRepDelta),
+                EmployerRivalRepDelta = GetInt(obj, "employerRivalRepDelta", defaults.EmployerRivalRepDelta),
+                EmployerTradePriceDelta = GetDouble(obj, "employerTradePriceDelta", defaults.EmployerTradePriceDelta),
+                EmployerRivalTradePriceDelta = GetDouble(obj, "employerRivalTradePriceDelta", defaults.EmployerRivalTradePriceDelta),
+                RivalCleanReward = GetLong(obj, "rivalCleanReward", defaults.RivalCleanReward),
+                RivalDirtyReward = GetLong(obj, "rivalDirtyReward", defaults.RivalDirtyReward),
+                RivalEmployerRepDelta = GetInt(obj, "rivalEmployerRepDelta", defaults.RivalEmployerRepDelta),
+                RivalRepDelta = GetInt(obj, "rivalRepDelta", defaults.RivalRepDelta),
+                RivalEmployerTradePriceDelta = GetDouble(obj, "rivalEmployerTradePriceDelta", defaults.RivalEmployerTradePriceDelta),
+                RivalTradePriceDelta = GetDouble(obj, "rivalTradePriceDelta", defaults.RivalTradePriceDelta)
+            };
         }
 
         private static CityAlertConfig ParseCityAlert(Dictionary<string, object> obj)
@@ -598,7 +633,9 @@ namespace NeonDistrict.Core.Config
                     MinPeakWanted = GetInt(tierObj, "minPeakWanted", 0),
                     LaunderFeeSurcharge = GetDouble(tierObj, "launderFeeSurcharge", 0.0),
                     RoadblockCount = GetInt(tierObj, "roadblockCount", 0),
-                    PatrolDensityMultiplier = GetDouble(tierObj, "patrolDensityMultiplier", 1.0)
+                    PatrolDensityMultiplier = GetDouble(tierObj, "patrolDensityMultiplier", 1.0),
+                    PedestrianDensityMultiplier = GetDouble(tierObj, "pedestrianDensityMultiplier", GetDefaultPedestrianDensity(level)),
+                    TrafficDensityMultiplier = GetDouble(tierObj, "trafficDensityMultiplier", GetDefaultTrafficDensity(level))
                 };
 
                 List<object> restricted = GetOptionalList(tierObj, "restrictedItemIds");
@@ -623,6 +660,28 @@ namespace NeonDistrict.Core.Config
             return cfg;
         }
 
+        private static double GetDefaultPedestrianDensity(CityAlertLevel level)
+        {
+            switch (level)
+            {
+                case CityAlertLevel.Medium: return 0.75;
+                case CityAlertLevel.High: return 0.45;
+                case CityAlertLevel.Lockdown: return 0.20;
+                default: return 1.0;
+            }
+        }
+
+        private static double GetDefaultTrafficDensity(CityAlertLevel level)
+        {
+            switch (level)
+            {
+                case CityAlertLevel.Medium: return 0.80;
+                case CityAlertLevel.High: return 0.55;
+                case CityAlertLevel.Lockdown: return 0.25;
+                default: return 1.0;
+            }
+        }
+
         private static CityAlertConfig CreateDefaultCityAlertConfig()
         {
             var cfg = new CityAlertConfig
@@ -639,7 +698,9 @@ namespace NeonDistrict.Core.Config
                 MinPeakWanted = 0,
                 LaunderFeeSurcharge = 0.0,
                 RoadblockCount = 0,
-                PatrolDensityMultiplier = 1.0
+                PatrolDensityMultiplier = 1.0,
+                PedestrianDensityMultiplier = 1.0,
+                TrafficDensityMultiplier = 1.0
             });
             cfg.Tiers.Add(new CityAlertTierConfig
             {
@@ -649,7 +710,9 @@ namespace NeonDistrict.Core.Config
                 MinPeakWanted = 2,
                 LaunderFeeSurcharge = 0.05,
                 RoadblockCount = 1,
-                PatrolDensityMultiplier = 1.35
+                PatrolDensityMultiplier = 1.35,
+                PedestrianDensityMultiplier = 0.75,
+                TrafficDensityMultiplier = 0.80
             });
             cfg.Tiers.Add(new CityAlertTierConfig
             {
@@ -660,6 +723,8 @@ namespace NeonDistrict.Core.Config
                 LaunderFeeSurcharge = 0.10,
                 RoadblockCount = 2,
                 PatrolDensityMultiplier = 1.75,
+                PedestrianDensityMultiplier = 0.45,
+                TrafficDensityMultiplier = 0.55,
                 RestrictedItemIds = new List<string> { "wpn_ak47", "armor_heavy" }
             });
             cfg.Tiers.Add(new CityAlertTierConfig
@@ -671,6 +736,8 @@ namespace NeonDistrict.Core.Config
                 LaunderFeeSurcharge = 0.18,
                 RoadblockCount = 4,
                 PatrolDensityMultiplier = 2.25,
+                PedestrianDensityMultiplier = 0.20,
+                TrafficDensityMultiplier = 0.25,
                 RestrictedItemIds = new List<string> { "wpn_ak47", "armor_heavy", "veh_police_01" }
             });
             return cfg;
@@ -861,7 +928,8 @@ namespace NeonDistrict.Core.Config
             {
                 if (tier.MinCrimeScore < 0 || tier.MinPeakWanted < 0 ||
                     tier.LaunderFeeSurcharge < 0.0 || tier.LaunderFeeSurcharge > 1.0 ||
-                    tier.RoadblockCount < 0 || tier.PatrolDensityMultiplier <= 0.0)
+                    tier.RoadblockCount < 0 || tier.PatrolDensityMultiplier <= 0.0 ||
+                    tier.PedestrianDensityMultiplier <= 0.0 || tier.TrafficDensityMultiplier <= 0.0)
                 {
                     throw new ConfigValidationException("Invalid cityAlert tier config: " + tier.Level);
                 }
@@ -898,6 +966,18 @@ namespace NeonDistrict.Core.Config
                     wp.AmbientRainVolume < 0.0 || wp.AmbientRainVolume > 1.0)
                 {
                     throw new ConfigValidationException("Invalid weather preset config: " + wp.Mode);
+                }
+            }
+
+            if (data.ShadowTrail != null)
+            {
+                var st = data.ShadowTrail;
+                if (st.TooCloseDistance <= 0.0 || st.TooFarDistance <= st.TooCloseDistance ||
+                    st.LoseTargetSeconds <= 0.0 || st.InvestigationDurationSeconds <= 0.0 ||
+                    st.EmployerCleanReward < 0 || st.EmployerDirtyReward < 0 ||
+                    st.RivalCleanReward < 0 || st.RivalDirtyReward < 0)
+                {
+                    throw new ConfigValidationException("Invalid shadowTrail config.");
                 }
             }
         }

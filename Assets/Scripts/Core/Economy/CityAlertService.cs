@@ -18,11 +18,16 @@ namespace NeonDistrict.Core.Economy
         public double BlackMarketFeeSurcharge { get; set; }
         public int RoadblockCount { get; set; }
         public double PatrolDensityMultiplier { get; set; }
+        public double PedestrianDensityMultiplier { get; set; }
+        public double TrafficDensityMultiplier { get; set; }
         public List<string> RestrictedItemIds { get; set; }
 
         public CityAlertState()
         {
             DisplayName = string.Empty;
+            PatrolDensityMultiplier = 1.0;
+            PedestrianDensityMultiplier = 1.0;
+            TrafficDensityMultiplier = 1.0;
             RestrictedItemIds = new List<string>();
         }
 
@@ -39,11 +44,22 @@ namespace NeonDistrict.Core.Economy
                 BlackMarketFeeSurcharge = BlackMarketFeeSurcharge,
                 RoadblockCount = RoadblockCount,
                 PatrolDensityMultiplier = PatrolDensityMultiplier,
+                PedestrianDensityMultiplier = PedestrianDensityMultiplier,
+                TrafficDensityMultiplier = TrafficDensityMultiplier,
                 RestrictedItemIds = RestrictedItemIds != null
                     ? new List<string>(RestrictedItemIds)
                     : new List<string>()
             };
         }
+    }
+
+    public sealed class CityEcologyProfile
+    {
+        public CityAlertLevel AlertLevel { get; set; }
+        public double PedestrianDensityMultiplier { get; set; }
+        public double TrafficDensityMultiplier { get; set; }
+        public double PatrolDensityMultiplier { get; set; }
+        public int RoadblockCount { get; set; }
     }
 
     public sealed class CityAlertService
@@ -170,6 +186,8 @@ namespace NeonDistrict.Core.Economy
                 BlackMarketFeeSurcharge = tier != null ? tier.LaunderFeeSurcharge : 0.0,
                 RoadblockCount = tier != null ? tier.RoadblockCount : 0,
                 PatrolDensityMultiplier = tier != null ? tier.PatrolDensityMultiplier : 1.0,
+                PedestrianDensityMultiplier = tier != null ? tier.PedestrianDensityMultiplier : 1.0,
+                TrafficDensityMultiplier = tier != null ? tier.TrafficDensityMultiplier : 1.0,
                 RestrictedItemIds = tier != null && tier.RestrictedItemIds != null
                     ? new List<string>(tier.RestrictedItemIds)
                     : new List<string>()
@@ -215,6 +233,31 @@ namespace NeonDistrict.Core.Economy
         {
             CityAlertTierConfig tier = GetTierConfig(_currentLevel);
             return tier != null ? tier.PatrolDensityMultiplier : 1.0;
+        }
+
+        public double GetPedestrianDensity()
+        {
+            CityAlertTierConfig tier = GetTierConfig(_currentLevel);
+            return tier != null ? tier.PedestrianDensityMultiplier : 1.0;
+        }
+
+        public double GetTrafficDensity()
+        {
+            CityAlertTierConfig tier = GetTierConfig(_currentLevel);
+            return tier != null ? tier.TrafficDensityMultiplier : 1.0;
+        }
+
+        public CityEcologyProfile GetEcologyProfile()
+        {
+            CityAlertTierConfig tier = GetTierConfig(_currentLevel);
+            return new CityEcologyProfile
+            {
+                AlertLevel = _currentLevel,
+                PedestrianDensityMultiplier = tier != null ? tier.PedestrianDensityMultiplier : 1.0,
+                TrafficDensityMultiplier = tier != null ? tier.TrafficDensityMultiplier : 1.0,
+                PatrolDensityMultiplier = tier != null ? tier.PatrolDensityMultiplier : 1.0,
+                RoadblockCount = tier != null ? tier.RoadblockCount : 0
+            };
         }
 
         public void RestoreState(CityAlertState state)

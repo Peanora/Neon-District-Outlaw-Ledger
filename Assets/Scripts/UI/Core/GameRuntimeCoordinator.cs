@@ -54,12 +54,14 @@ namespace NeonDistrict.UI.Core
         public PlayerVehicleMountController VehicleMount { get; private set; }
         public CityTrafficManager TrafficManager { get; private set; }
         public CityPedestrianManager PedestrianManager { get; private set; }
+        public CityEcologyDirector EcologyDirector { get; private set; }
         public WeaponCombatController WeaponCombat { get; private set; }
         public WantedPursuitDirector WantedDirector { get; private set; }
         public CityRoadblockDirector RoadblockDirector { get; private set; }
         public DynamicWeatherLightingController WeatherController { get; private set; }
         public ContractWorldOrchestrator ContractOrchestrator { get; private set; }
         public IReadOnlyList<InteractableTerminalTrigger> WorldTerminals => _worldTerminals;
+        public IReadOnlyList<WorldCoverSpot> CoverSpots => Bootstrap != null ? Bootstrap.CoverSpots : Array.Empty<WorldCoverSpot>();
 
         public UiStateMachineController UiController { get; private set; }
         public TacticalMapContractPanel TacticalPanel { get; private set; }
@@ -376,13 +378,18 @@ namespace NeonDistrict.UI.Core
                 Bootstrap.AudioController,
                 followCam);
 
+            RoadblockDirector = Bootstrap.RoadblockDirector ?? _systemsRoot.AddComponent<CityRoadblockDirector>();
+
             WantedDirector = _systemsRoot.AddComponent<WantedPursuitDirector>();
             WantedDirector.Initialize(
                 Session.Combat,
                 WeaponCombat,
                 Bootstrap.PlayerRig,
                 Bootstrap.Catalog,
-                Bootstrap.AudioController);
+                Bootstrap.AudioController,
+                VehicleMount,
+                RoadblockDirector);
+            WantedDirector.RegisterCoverSpots(Bootstrap.CoverSpots);
 
             WeatherController = Bootstrap.WeatherController
                 ?? DynamicWeatherLightingController.Instance
@@ -394,8 +401,21 @@ namespace NeonDistrict.UI.Core
                 WeatherController.ApplyWeatherPresets(duskPreset, nightPreset);
             }
 
-            RoadblockDirector = Bootstrap.RoadblockDirector ?? _systemsRoot.AddComponent<CityRoadblockDirector>();
             RoadblockDirector.Initialize(Bootstrap.Catalog, Bootstrap.AudioController, WantedDirector);
+
+            EcologyDirector = _systemsRoot.AddComponent<CityEcologyDirector>();
+            EcologyDirector.Initialize(
+                PedestrianManager,
+                TrafficManager,
+                Session.CityAlert,
+                RoadblockDirector,
+                WantedDirector,
+                basePedestrians: 8,
+                baseTraffic: 6);
+            EcologyDirector.BindWeaponCombat(WeaponCombat);
+            EcologyDirector.BindVehicleMount(VehicleMount);
+            EcologyDirector.SetPlayerTransform(Bootstrap.PlayerRig != null ? Bootstrap.PlayerRig.transform : null);
+            SyncEcologyMonitoredVehicles();
 
             ContractOrchestrator = Bootstrap.ContractOrchestrator ?? _systemsRoot.AddComponent<ContractWorldOrchestrator>();
             ContractOrchestrator.Initialize(
@@ -494,6 +514,13 @@ namespace NeonDistrict.UI.Core
                 TacticalPanel.OnContractExecutionStarted += HandleContractExecutionStartedFromUi;
                 TacticalPanel.OnContractAborted += HandleContractAbortedFromUi;
                 TacticalPanel.OnContractFailed += HandleContractAbortedFromUi;
+                TacticalPanel.OnShadowTrailChoiceSelected += HandleShadowTrailChoiceSelectedFromUi;
+            }
+
+            if (VehicleMount != null)
+            {
+                VehicleMount.OnMountStateChanged += HandleVehicleMountStateChanged;
+                VehicleMount.OnVehicleSignatureChanged += HandleVehicleSignatureChanged;
             }
 
             if (WeaponCombat != null)
@@ -592,7 +619,7 @@ namespace NeonDistrict.UI.Core
 
         public void SyncCityAlertToWorld(bool force = false)
         {
-            if (Session == null || RoadblockDirector == null) return;
+            if (Session == null) return;
 
             var alertState = Session.GetCityAlertState();
             if (alertState == null) return;
@@ -600,17 +627,17 @@ namespace NeonDistrict.UI.Core
             bool heistOwnsRoadblocks = ContractOrchestrator != null
                 && ContractOrchestrator.IsGarageHeistActive
                 && ContractOrchestrator.CurrentGarageHeistStage == GarageHeistStage.BreakoutRoadblock;
-            if (heistOwnsRoadblocks && !force)
-            {
-                return;
-            }
 
             if (force || alertState.Level != _lastSyncedAlertLevel || alertState.RoadblockCount != _lastSyncedRoadblockCount)
             {
                 _suppressAmbientPatrolAfterClear = false;
                 _lastSyncedAlertLevel = alertState.Level;
                 _lastSyncedRoadblockCount = alertState.RoadblockCount;
-                RoadblockDirector.ApplyAlertState(alertState);
+                EcologyDirector?.ApplyAlertState(alertState, immediate: force);
+                if (RoadblockDirector != null && (!heistOwnsRoadblocks || force))
+                {
+                    RoadblockDirector.ApplyAlertState(alertState);
+                }
             }
         }
 
@@ -707,6 +734,43 @@ namespace NeonDistrict.UI.Core
             ContractOrchestrator?.CleanupAllWorldContractObjects();
             VehicleSpawner?.SyncWithRegistry();
             RefreshAllPanels();
+        }
+
+        private void HandleShadowTrailChoiceSelectedFromUi(ContractOperationResult res)
+        {
+            RefreshAllPanels();
+        }
+
+        private void HandleVehicleMountStateChanged(bool isMounted, RealisticVehicleController vehicle)
+        {
+            if (vehicle != null)
+            {
+                EcologyDirector?.RegisterMonitoredVehicle(vehicle);
+            }
+            WantedDirector?.BindVehicleMountController(VehicleMount);
+            SyncHudSnapshot();
+        }
+
+        private void HandleVehicleSignatureChanged(string prevSignature, string nextSignature, RealisticVehicleController vehicle)
+        {
+            if (vehicle != null)
+            {
+                EcologyDirector?.RegisterMonitoredVehicle(vehicle);
+            }
+            WantedDirector?.BindVehicleMountController(VehicleMount);
+            SyncHudSnapshot();
+        }
+
+        private void SyncEcologyMonitoredVehicles()
+        {
+            if (EcologyDirector == null || VehicleSpawner == null) return;
+            foreach (var vehicle in VehicleSpawner.GetAllSpawnedVehicles())
+            {
+                if (vehicle != null)
+                {
+                    EcologyDirector.RegisterMonitoredVehicle(vehicle);
+                }
+            }
         }
 
         private void HandlePlayerDefeated(DamageAppliedResult damageResult, Vector3 sourcePosition, string sourceName)
@@ -826,6 +890,7 @@ namespace NeonDistrict.UI.Core
                 ctrl.SyncFromRegistry();
             }
             RefreshAllPanels();
+            SyncEcologyMonitoredVehicles();
         }
 
         private void HandleWeaponEquippedFromUi(string weaponId)
@@ -837,6 +902,7 @@ namespace NeonDistrict.UI.Core
         private void SyncVehiclesAndRefresh()
         {
             VehicleSpawner?.SyncWithRegistry();
+            SyncEcologyMonitoredVehicles();
             RefreshAllPanels();
         }
 
@@ -878,8 +944,16 @@ namespace NeonDistrict.UI.Core
                 WeaponCombat,
                 Bootstrap.PlayerRig,
                 Bootstrap.Catalog,
-                Bootstrap.AudioController);
+                Bootstrap.AudioController,
+                VehicleMount,
+                RoadblockDirector);
+            WantedDirector?.RegisterCoverSpots(Bootstrap.CoverSpots);
             RoadblockDirector?.Initialize(Bootstrap.Catalog, Bootstrap.AudioController, WantedDirector);
+            EcologyDirector?.BindAlertService(Session.CityAlert, syncImmediately: false);
+            EcologyDirector?.BindWeaponCombat(WeaponCombat);
+            EcologyDirector?.BindVehicleMount(VehicleMount);
+            EcologyDirector?.SetPlayerTransform(Bootstrap.PlayerRig != null ? Bootstrap.PlayerRig.transform : null);
+            SyncEcologyMonitoredVehicles();
             ContractOrchestrator?.Initialize(
                 Session.Contracts,
                 ConfigCatalog,
@@ -985,19 +1059,30 @@ namespace NeonDistrict.UI.Core
 
             var activeContract = Session.Contracts.ActiveContract;
             _hudSnapshot.HasActiveContract = activeContract != null;
+            bool isShadowTrail = ContractOrchestrator != null && ContractOrchestrator.IsShadowTrailActive;
+            ShadowTrailWorldSnapshot shadowTrail = isShadowTrail
+                ? ContractOrchestrator.GetShadowTrailSnapshot()
+                : default;
+
             if (activeContract != null)
             {
                 bool isGarageHeist = activeContract.GarageHeistStage != GarageHeistStage.None ||
                     string.Equals(activeContract.ContractId, ContractStateMachine.GarageHeistContractId, StringComparison.Ordinal);
+                bool isShadowContract = isShadowTrail ||
+                    string.Equals(activeContract.ContractId, ContractStateMachine.ShadowTrailContractId, StringComparison.OrdinalIgnoreCase);
                 _hudSnapshot.IsGarageHeistActive = isGarageHeist;
                 _hudSnapshot.GarageHeistStage = activeContract.GarageHeistStage;
                 _hudSnapshot.ContractTitle = activeContract.Title;
                 _hudSnapshot.ContractStageLabel = isGarageHeist
                     ? FormatGarageHeistStage(activeContract.GarageHeistStage)
-                    : FormatContractStage(activeContract.Stage);
+                    : (isShadowContract
+                        ? FormatShadowTrailStage(activeContract.ShadowTrailStage)
+                        : FormatContractStage(activeContract.Stage));
                 _hudSnapshot.ContractObjective = ContractOrchestrator != null && ContractOrchestrator.CurrentObjective != null
                     ? ContractOrchestrator.CurrentObjective.LabelZh
-                    : (ContractOrchestrator != null ? ContractOrchestrator.LastStatusMessage : string.Empty);
+                    : (isShadowTrail && !string.IsNullOrEmpty(shadowTrail.StatusMessageZh)
+                        ? shadowTrail.StatusMessageZh
+                        : (ContractOrchestrator != null ? ContractOrchestrator.LastStatusMessage : string.Empty));
                 _hudSnapshot.ContractRemainingSeconds = ContractOrchestrator != null ? ContractOrchestrator.RemainingTimeSeconds : 0f;
             }
             else
@@ -1008,6 +1093,35 @@ namespace NeonDistrict.UI.Core
                 _hudSnapshot.ContractStageLabel = string.Empty;
                 _hudSnapshot.ContractObjective = string.Empty;
                 _hudSnapshot.ContractRemainingSeconds = 0f;
+            }
+
+            if (shadowTrail.IsActive)
+            {
+                _hudSnapshot.IsShadowTrailActive = true;
+                _hudSnapshot.ShadowTrailStage = shadowTrail.Stage;
+                _hudSnapshot.ShadowTrailTargetBehavior = shadowTrail.TargetBehavior;
+                _hudSnapshot.ShadowTrailDistanceMeters = shadowTrail.DistanceToTargetMeters;
+                _hudSnapshot.ShadowTrailSuspicionNormalized = shadowTrail.SuspicionNormalized;
+                _hudSnapshot.ShadowTrailLostContactRemainingSeconds = Mathf.Max(0f, shadowTrail.LostContactLimitSeconds - shadowTrail.LostContactTimer);
+                _hudSnapshot.ShadowTrailInvestigationProgress = shadowTrail.InvestigationProgress;
+                _hudSnapshot.ShadowTrailTooCloseWarning = shadowTrail.IsTooCloseWarning;
+                _hudSnapshot.ShadowTrailTooFarWarning = shadowTrail.IsTooFarWarning;
+                _hudSnapshot.ShadowTrailCanRetry = shadowTrail.CanRetryTailing;
+                _hudSnapshot.ShadowTrailStatusHint = shadowTrail.StatusMessageZh ?? string.Empty;
+            }
+            else
+            {
+                _hudSnapshot.IsShadowTrailActive = false;
+                _hudSnapshot.ShadowTrailStage = ShadowTrailStage.Available;
+                _hudSnapshot.ShadowTrailTargetBehavior = ShadowTrailTargetBehavior.Normal;
+                _hudSnapshot.ShadowTrailDistanceMeters = 0f;
+                _hudSnapshot.ShadowTrailSuspicionNormalized = 0f;
+                _hudSnapshot.ShadowTrailLostContactRemainingSeconds = 0f;
+                _hudSnapshot.ShadowTrailInvestigationProgress = 0f;
+                _hudSnapshot.ShadowTrailTooCloseWarning = false;
+                _hudSnapshot.ShadowTrailTooFarWarning = false;
+                _hudSnapshot.ShadowTrailCanRetry = false;
+                _hudSnapshot.ShadowTrailStatusHint = string.Empty;
             }
 
             var alertState = Session.GetCityAlertState();
@@ -1045,14 +1159,21 @@ namespace NeonDistrict.UI.Core
             if (Bootstrap != null && Bootstrap.PlayerRig != null)
             {
                 _hudSnapshot.PlayerWorldPosition = Bootstrap.PlayerRig.transform.position;
-                _hudSnapshot.PlayerYawDegrees = Bootstrap.PlayerRig.FollowCamera.transform.eulerAngles.y;
+                _hudSnapshot.PlayerYawDegrees = Bootstrap.PlayerRig.FollowCamera != null
+                    ? Bootstrap.PlayerRig.FollowCamera.transform.eulerAngles.y
+                    : Bootstrap.PlayerRig.transform.eulerAngles.y;
             }
 
             _hudSnapshot.WaypointWorldPosition = ContractOrchestrator != null && ContractOrchestrator.CurrentObjective != null
                 ? ContractOrchestrator.CurrentObjective.WorldPosition
-                : (Vector3?)null;
+                : (shadowTrail.IsActive && shadowTrail.HasTargetVehicle
+                    ? shadowTrail.TargetPosition
+                    : (Vector3?)null);
 
-            BuildRadarBlips(_hudSnapshot.Blips);
+            PursuitSnapshot pursuit = WantedDirector != null ? WantedDirector.GetPursuitSnapshot() : null;
+            PopulatePursuitAndNavigationSnapshot(_hudSnapshot, pursuit);
+
+            BuildRadarBlips(_hudSnapshot.Blips, pursuit, shadowTrail);
             _hudSnapshot.ContextPromptKey = _hudSnapshot.ContextPromptAction = string.Empty;
             var hints = GameplayHintState.Compose(isDriving, false, false, dash.SpeedKmh, null, null);
             var player = Bootstrap.PlayerRig;
@@ -1077,7 +1198,73 @@ namespace NeonDistrict.UI.Core
             UiController.GameplayHud.ApplySnapshot(_hudSnapshot, hints);
         }
 
-        private void BuildRadarBlips(List<RadarBlipData> blips)
+        private void PopulatePursuitAndNavigationSnapshot(HudSnapshot snapshot, PursuitSnapshot pursuit)
+        {
+            snapshot.DiscoveredPolicePositions ??= new List<Vector3>();
+            snapshot.DiscoveredPolicePositions.Clear();
+            snapshot.RoadblockPositions ??= new List<Vector3>();
+            snapshot.RoadblockPositions.Clear();
+            snapshot.NavigationPathWorldPoints ??= new List<Vector3>();
+            snapshot.NavigationPathWorldPoints.Clear();
+
+            if (pursuit != null)
+            {
+                if (pursuit.DiscoveredPoliceUnits != null)
+                {
+                    for (int i = 0; i < pursuit.DiscoveredPoliceUnits.Count; i++)
+                    {
+                        snapshot.DiscoveredPolicePositions.Add(pursuit.DiscoveredPoliceUnits[i].Position);
+                    }
+                }
+
+                if (pursuit.ActiveRoadblockPositions != null && pursuit.ActiveRoadblockPositions.Count > 0)
+                {
+                    snapshot.RoadblockPositions.AddRange(pursuit.ActiveRoadblockPositions);
+                }
+
+                snapshot.HasPoliceSearchZone = pursuit.PursuitPhase == PursuitPhase.AreaSearch && pursuit.SearchRadius > 0.5f;
+                snapshot.PoliceSearchCenter = pursuit.LastKnownPlayerPos;
+                snapshot.PoliceSearchRadius = pursuit.SearchRadius;
+                snapshot.PoliceSearchRemainingSeconds = pursuit.SearchRemainingTime;
+                snapshot.PursuitPhaseLabel = FormatPursuitPhase(pursuit.PursuitPhase);
+                snapshot.IsPlayerInCover = pursuit.IsPlayerInCover;
+                snapshot.IsVehicleDisguised = WantedDirector != null && WantedDirector.IsVehicleDisguised;
+                snapshot.LastEvadeMethod = pursuit.LastEvadeMethod ?? string.Empty;
+            }
+            else
+            {
+                snapshot.HasPoliceSearchZone = false;
+                snapshot.PoliceSearchCenter = Vector3.zero;
+                snapshot.PoliceSearchRadius = 0f;
+                snapshot.PoliceSearchRemainingSeconds = 0f;
+                snapshot.PursuitPhaseLabel = string.Empty;
+                snapshot.IsPlayerInCover = false;
+                snapshot.IsVehicleDisguised = false;
+                snapshot.LastEvadeMethod = string.Empty;
+            }
+
+            if (snapshot.RoadblockPositions.Count == 0 && RoadblockDirector != null)
+            {
+                snapshot.RoadblockPositions.AddRange(RoadblockDirector.GetActiveRoadblockPositions());
+            }
+
+            if (snapshot.WaypointWorldPosition.HasValue)
+            {
+                Vector3 start = snapshot.PlayerWorldPosition;
+                Vector3 goal = snapshot.WaypointWorldPosition.Value;
+                snapshot.NavigationPathWorldPoints.Add(start);
+                if (Mathf.Abs(goal.x - start.x) > 8f && Mathf.Abs(goal.z - start.z) > 8f)
+                {
+                    Vector3 corner = Mathf.Abs(start.x) < Mathf.Abs(start.z)
+                        ? new Vector3(start.x, start.y, goal.z)
+                        : new Vector3(goal.x, start.y, start.z);
+                    snapshot.NavigationPathWorldPoints.Add(corner);
+                }
+                snapshot.NavigationPathWorldPoints.Add(goal);
+            }
+        }
+
+        private void BuildRadarBlips(List<RadarBlipData> blips, PursuitSnapshot pursuit, ShadowTrailWorldSnapshot shadowTrail)
         {
             blips.Clear();
 
@@ -1093,16 +1280,26 @@ namespace NeonDistrict.UI.Core
                 }
             }
 
-            if (WantedDirector != null)
+            if (pursuit != null && pursuit.DiscoveredPoliceUnits != null)
             {
-                var cars = WantedDirector.PoliceVehicles;
-                for (int i = 0; i < cars.Count; i++)
+                for (int i = 0; i < pursuit.DiscoveredPoliceUnits.Count; i++)
                 {
-                    if (cars[i].RootObject != null)
-                    {
-                        blips.Add(new RadarBlipData(RadarBlipKind.Police, cars[i].UnitId, cars[i].RootObject.transform.position));
-                    }
+                    var unit = pursuit.DiscoveredPoliceUnits[i];
+                    blips.Add(new RadarBlipData(RadarBlipKind.Police, unit.UnitId, unit.Position));
                 }
+            }
+
+            if (_hudSnapshot.RoadblockPositions != null)
+            {
+                for (int i = 0; i < _hudSnapshot.RoadblockPositions.Count; i++)
+                {
+                    blips.Add(new RadarBlipData(RadarBlipKind.Roadblock, "道路封锁", _hudSnapshot.RoadblockPositions[i]));
+                }
+            }
+
+            if (shadowTrail.IsActive && shadowTrail.HasTargetVehicle)
+            {
+                blips.Add(new RadarBlipData(RadarBlipKind.ShadowTrailTarget, "暗线追踪目标", shadowTrail.TargetPosition));
             }
 
             if (ContractOrchestrator != null && ContractOrchestrator.CurrentObjective != null)
@@ -1130,6 +1327,21 @@ namespace NeonDistrict.UI.Core
             key = "E";
             action = string.Empty;
 
+            if (ContractOrchestrator != null && ContractOrchestrator.IsShadowTrailActive && ContractOrchestrator.ShadowTrailController != null)
+            {
+                if (ContractOrchestrator.ShadowTrailController.CanRetryTailing)
+                {
+                    key = "R";
+                    action = "重试尾随追踪";
+                    return false;
+                }
+                if (ContractOrchestrator.ShadowTrailController.IsChoicePending)
+                {
+                    key = "1 / 2";
+                    action = "选择情报交付对象";
+                    return false;
+                }
+            }
             if (isDriving)
             {
                 action = "下车";
@@ -1248,6 +1460,34 @@ namespace NeonDistrict.UI.Core
             }
         }
 
+        private static string FormatShadowTrailStage(ShadowTrailStage stage)
+        {
+            switch (stage)
+            {
+                case ShadowTrailStage.Accepted: return "1. 接近目标车辆";
+                case ShadowTrailStage.Tailing: return "2. 驾车尾随追踪";
+                case ShadowTrailStage.StealthInvestigate: return "3. 隐蔽调查取证";
+                case ShadowTrailStage.IntelAcquired:
+                case ShadowTrailStage.ChoicePending: return "4. 选择情报交付对象";
+                case ShadowTrailStage.Extracting: return "5. 携带情报撤离结算";
+                case ShadowTrailStage.Completed: return "已完成";
+                case ShadowTrailStage.Failed: return "已失败";
+                case ShadowTrailStage.Aborted: return "已放弃";
+                default: return "待命";
+            }
+        }
+
+        private static string FormatPursuitPhase(PursuitPhase phase)
+        {
+            switch (phase)
+            {
+                case PursuitPhase.VisualChase: return "视线追捕";
+                case PursuitPhase.AreaSearch: return "区域搜索";
+                case PursuitPhase.Evaded: return "已摆脱追捕";
+                default: return string.Empty;
+            }
+        }
+
         private static string FormatWeatherMode(WeatherMode mode)
         {
             return mode == WeatherMode.NeonRainyNight ? "霓虹雨夜" : "晴朗黄昏";
@@ -1304,6 +1544,13 @@ namespace NeonDistrict.UI.Core
                 TacticalPanel.OnContractExecutionStarted -= HandleContractExecutionStartedFromUi;
                 TacticalPanel.OnContractAborted -= HandleContractAbortedFromUi;
                 TacticalPanel.OnContractFailed -= HandleContractAbortedFromUi;
+                TacticalPanel.OnShadowTrailChoiceSelected -= HandleShadowTrailChoiceSelectedFromUi;
+            }
+
+            if (VehicleMount != null)
+            {
+                VehicleMount.OnMountStateChanged -= HandleVehicleMountStateChanged;
+                VehicleMount.OnVehicleSignatureChanged -= HandleVehicleSignatureChanged;
             }
 
             if (WeaponCombat != null)

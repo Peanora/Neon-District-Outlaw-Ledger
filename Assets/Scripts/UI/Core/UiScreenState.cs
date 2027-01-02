@@ -155,7 +155,56 @@ namespace NeonDistrict.UI.Core
         Safehouse = 2,
         Police = 3,
         ContractObjective = 4,
-        Vehicle = 5
+        Vehicle = 5,
+        Roadblock = 6,
+        SearchZone = 7,
+        ShadowTrailTarget = 8
+    }
+
+    public readonly struct TradePriceModifierState
+    {
+        public readonly string FactionId;
+        public readonly string FactionDisplayName;
+        public readonly int Reputation;
+        public readonly double BaseFactionMultiplier;
+        public readonly double ContractModifierDelta;
+        public readonly double EffectiveMultiplier;
+        public readonly string SourceReason;
+
+        public bool IsDiscount => EffectiveMultiplier < 0.9999;
+        public bool IsMarkup => EffectiveMultiplier > 1.0001;
+        public double DeltaPercent => (EffectiveMultiplier - 1.0) * 100.0;
+
+        public TradePriceModifierState(
+            string factionId,
+            string factionDisplayName,
+            int reputation,
+            double baseFactionMultiplier,
+            double contractModifierDelta,
+            double effectiveMultiplier,
+            string sourceReason = "")
+        {
+            FactionId = factionId ?? string.Empty;
+            FactionDisplayName = string.IsNullOrWhiteSpace(factionDisplayName) ? (factionId ?? string.Empty) : factionDisplayName;
+            Reputation = reputation;
+            BaseFactionMultiplier = baseFactionMultiplier;
+            ContractModifierDelta = contractModifierDelta;
+            EffectiveMultiplier = effectiveMultiplier;
+            SourceReason = sourceReason ?? string.Empty;
+        }
+
+        public string FormatDeltaTagZh()
+        {
+            int pct = Mathf.RoundToInt((float)Math.Abs(DeltaPercent));
+            if (IsDiscount) return $"折扣 -{pct}%";
+            if (IsMarkup) return $"溢价 +{pct}%";
+            return "平价 100%";
+        }
+
+        public string FormatCompactZh()
+        {
+            return $"{FactionDisplayName} {EffectiveMultiplier:F2}x({FormatDeltaTagZh()})";
+        }
     }
 
     public readonly struct RadarBlipData
@@ -232,5 +281,30 @@ namespace NeonDistrict.UI.Core
 
         public WeatherMode CurrentWeatherMode = WeatherMode.ClearDusk;
         public string WeatherDisplayName = "晴朗黄昏";
+
+        // V2.3: Adaptive tactical minimap, pursuit search/roadblock layers & Shadow Trail HUD
+        public List<Vector3> NavigationPathWorldPoints = new List<Vector3>();
+        public List<Vector3> DiscoveredPolicePositions = new List<Vector3>();
+        public List<Vector3> RoadblockPositions = new List<Vector3>();
+        public bool HasPoliceSearchZone;
+        public Vector3 PoliceSearchCenter;
+        public float PoliceSearchRadius;
+        public float PoliceSearchRemainingSeconds;
+        public string PursuitPhaseLabel = string.Empty;
+        public bool IsPlayerInCover;
+        public bool IsVehicleDisguised;
+        public string LastEvadeMethod = string.Empty;
+
+        public bool IsShadowTrailActive;
+        public ShadowTrailStage ShadowTrailStage = ShadowTrailStage.Available;
+        public ShadowTrailTargetBehavior ShadowTrailTargetBehavior = ShadowTrailTargetBehavior.Normal;
+        public float ShadowTrailDistanceMeters;
+        public float ShadowTrailSuspicionNormalized;
+        public float ShadowTrailLostContactRemainingSeconds;
+        public float ShadowTrailInvestigationProgress;
+        public bool ShadowTrailTooCloseWarning;
+        public bool ShadowTrailTooFarWarning;
+        public bool ShadowTrailCanRetry;
+        public string ShadowTrailStatusHint = string.Empty;
     }
 }

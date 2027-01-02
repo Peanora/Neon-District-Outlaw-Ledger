@@ -65,6 +65,11 @@ namespace NeonDistrict.UI.Screens
         private Button _beginStealthButton;
         private Button _beginAssaultButton;
         private Button _abortContractButton;
+        private GameObject _shadowTrailChoiceBox;
+        private Text _employerOptionText;
+        private Text _rivalOptionText;
+        private Button _deliverEmployerButton;
+        private Button _sellRivalButton;
         private bool _built;
 
         private string _lastRequestSignature = string.Empty;
@@ -89,12 +94,18 @@ namespace NeonDistrict.UI.Screens
         public Button BeginStealthButton => _beginStealthButton;
         public Button BeginAssaultButton => _beginAssaultButton;
         public Button AbortActiveContractButton => _abortContractButton;
+        public GameObject ShadowTrailChoicePanelRoot => _shadowTrailChoiceBox;
+        public Button DeliverToEmployerButton => _deliverEmployerButton;
+        public Button SellToRivalButton => _sellRivalButton;
+        public string EmployerChoiceComparisonText => _employerOptionText != null ? _employerOptionText.text : string.Empty;
+        public string RivalChoiceComparisonText => _rivalOptionText != null ? _rivalOptionText.text : string.Empty;
 
         public event Action<string> OnContractTracked;
         public event Action<ContractOperationResult> OnContractAccepted;
         public event Action<ContractOperationResult> OnContractExecutionStarted;
         public event Action<ContractOperationResult> OnContractAborted;
         public event Action<ContractOperationResult> OnContractFailed;
+        public event Action<ContractOperationResult> OnShadowTrailChoiceSelected;
 
         public void Initialize(Transform parent, GameDomainSession session, UiStateMachineController uiController = null)
         {
@@ -202,8 +213,9 @@ namespace NeonDistrict.UI.Screens
                 ? ResolveActiveInvolvedVehicleId()
                 : involvedVehicleId.Trim();
 
+            int historyCount = _session.Contracts.History != null ? _session.Contracts.History.Count : 0;
             string key = string.IsNullOrWhiteSpace(idempotencyKey)
-                ? ResolveBurstIdempotencyKey($"accept:{contractId}:{SelectedDepositAccount}")
+                ? ResolveBurstIdempotencyKey($"accept:{contractId}:{SelectedDepositAccount}:{historyCount}")
                 : idempotencyKey;
 
             var res = _session.Contracts.AcceptContract(contractId, SelectedDepositAccount, key, resolvedVehicleId);
@@ -274,6 +286,69 @@ namespace NeonDistrict.UI.Screens
             else
             {
                 SetStatus($"切换执行分支失败：{FormatContractError(res.ErrorCode, res.ErrorMessage)}", ChineseUiStyleFactory.AccentCrimson);
+            }
+
+            Refresh();
+            return res;
+        }
+
+        public ContractOperationResult ChooseShadowTrailDelivery(ShadowTrailDeliveryChoice choice, string idempotencyKey = null)
+        {
+            if (_session == null || !_session.Contracts.HasActiveContract)
+            {
+                SetStatus("当前没有进行中的「暗线追踪」合约。", ChineseUiStyleFactory.AccentAmber);
+                return ContractOperationResult.Failure(ContractErrors.NoActiveContract, "No active contract.");
+            }
+
+            var active = _session.Contracts.ActiveContract;
+            if (!IsShadowTrailContract(active))
+            {
+                SetStatus("当前合约不支持情报双分支交付选择。", ChineseUiStyleFactory.AccentAmber);
+                return ContractOperationResult.Failure(ContractErrors.ContractMismatch, "Active contract is not ShadowTrail.");
+            }
+
+            if (choice != ShadowTrailDeliveryChoice.DeliverToEmployer && choice != ShadowTrailDeliveryChoice.SellToRival)
+            {
+                SetStatus("请选择有效的交付对象：交给雇主或出售给敌对势力。", ChineseUiStyleFactory.AccentCrimson);
+                return ContractOperationResult.Failure(ContractErrors.InvalidApproach, "Invalid ShadowTrail delivery choice.");
+            }
+
+            string key = string.IsNullOrWhiteSpace(idempotencyKey)
+                ? ResolveBurstIdempotencyKey($"shadow_choice:{active.RunId}:{choice}")
+                : idempotencyKey;
+
+            ContractWorldOrchestrator orchestrator = GameRuntimeCoordinator.Instance != null
+                ? GameRuntimeCoordinator.Instance.ContractOrchestrator
+                : FindFirstObjectByType<ContractWorldOrchestrator>();
+
+            ContractOperationResult res;
+            if (orchestrator != null && orchestrator.IsShadowTrailActive)
+            {
+                res = orchestrator.SelectShadowTrailDelivery(choice, key);
+            }
+            else
+            {
+                if (active.ShadowTrailStage == ShadowTrailStage.IntelAcquired)
+                {
+                    _session.AdvanceShadowTrailStage(ShadowTrailStage.ChoicePending, key + "_pending");
+                }
+                res = _session.ChooseShadowTrailDelivery(choice, key);
+            }
+
+            LastOperationWasReplay = res.IsIdempotentReplay;
+            if (res.Ok)
+            {
+                string targetMsg = choice == ShadowTrailDeliveryChoice.DeliverToEmployer
+                    ? "已选择「交给雇主（街区商会）」：前往雇主交付点撤离结算，将获得更高合法奖金、商会声望与后续交易折扣。"
+                    : "已选择「出售给敌对势力（工业武装）」：前往黑市收购点撤离结算，将获得高额黑钱、敌对势力声望与折扣（商会声望下降并溢价）。";
+                SetStatus(targetMsg, choice == ShadowTrailDeliveryChoice.DeliverToEmployer
+                    ? ChineseUiStyleFactory.AccentEmerald
+                    : ChineseUiStyleFactory.AccentAmber);
+                OnShadowTrailChoiceSelected?.Invoke(res);
+            }
+            else
+            {
+                SetStatus($"选择交付对象失败：{FormatContractError(res.ErrorCode, res.ErrorMessage)}", ChineseUiStyleFactory.AccentCrimson);
             }
 
             Refresh();
@@ -402,6 +477,7 @@ namespace NeonDistrict.UI.Screens
 
             // Refresh active contract box
             var active = _session.Contracts.ActiveContract;
+            bool showShadowTrailChoice = false;
             if (active != null)
             {
                 string vehicleInfo = !string.IsNullOrEmpty(active.InvolvedVehicleId)
@@ -409,30 +485,39 @@ namespace NeonDistrict.UI.Screens
                     : string.Empty;
                 bool isGarageHeist = active.GarageHeistStage != GarageHeistStage.None ||
                     string.Equals(active.ContractId, ContractStateMachine.GarageHeistContractId, StringComparison.Ordinal);
-                string stageLabel = isGarageHeist
-                    ? FormatGarageHeistStage(active.GarageHeistStage)
-                    : FormatStage(active.Stage);
-                string approachHint = active.Stage == ContractStage.Preparation
-                    ? "待选择（[E]潜入 / [F]强攻）"
-                    : FormatApproach(active.Approach);
-                string garageLine = isGarageHeist
-                    ? $"\n四阶段流程：断电/干扰安保 → 破拆车库卷帘门 → 冲破警方路障 → 安全屋交车结算"
-                    : string.Empty;
+                bool isShadowTrail = IsShadowTrailContract(active);
+                string stageLabel = isShadowTrail
+                    ? FormatShadowTrailStage(active.ShadowTrailStage)
+                    : (isGarageHeist ? FormatGarageHeistStage(active.GarageHeistStage) : FormatStage(active.Stage));
+                string approachHint = isShadowTrail
+                    ? FormatShadowTrailChoice(active.ShadowTrailChoice)
+                    : (active.Stage == ContractStage.Preparation ? "待选择（[E]潜入 / [F]强攻）" : FormatApproach(active.Approach));
+                string extraLine = isShadowTrail
+                    ? "\n暗线流程：接取任务 → 驾车尾随 → 隐蔽调查 → 获取情报 → 选择交付对象 → 撤离结算"
+                    : (isGarageHeist
+                        ? "\n四阶段流程：断电/干扰安保 → 破拆车库卷帘门 → 冲破警方路障 → 安全屋交车结算"
+                        : string.Empty);
                 _activeContractText.text =
                     $"<b>当前执行中：{active.Title}</b>  [{stageLabel}]\n" +
-                    $"托管保证金：¥{active.LockedDeposit:N0} ({(active.DepositAccount == AccountType.Bank ? "银行" : "现金")})  |  方式：{approachHint}{vehicleInfo}{garageLine}";
-                bool canChooseApproach = active.Stage == ContractStage.Preparation;
+                    $"托管保证金：¥{active.LockedDeposit:N0} ({(active.DepositAccount == AccountType.Bank ? "银行" : "现金")})  |  方式：{approachHint}{vehicleInfo}{extraLine}";
+                bool canChooseApproach = !isShadowTrail && active.Stage == ContractStage.Preparation;
                 if (_beginStealthButton != null) _beginStealthButton.interactable = canChooseApproach;
                 if (_beginAssaultButton != null) _beginAssaultButton.interactable = canChooseApproach;
                 _abortContractButton.interactable = true;
+
+                showShadowTrailChoice = isShadowTrail &&
+                    (active.ShadowTrailStage == ShadowTrailStage.IntelAcquired ||
+                     active.ShadowTrailStage == ShadowTrailStage.ChoicePending);
             }
             else
             {
-                _activeContractText.text = "当前无进行中合约。可从右侧选择已解锁合约（含第 4 类「黑市车库劫案」）缴纳保证金接取。";
+                _activeContractText.text = "当前无进行中合约。可从右侧选择已解锁合约（含「暗线追踪」与「黑市车库劫案」）缴纳保证金接取。";
                 if (_beginStealthButton != null) _beginStealthButton.interactable = false;
                 if (_beginAssaultButton != null) _beginAssaultButton.interactable = false;
                 _abortContractButton.interactable = false;
             }
+
+            RefreshShadowTrailChoicePanel(active, showShadowTrailChoice);
 
             RefreshLastSettlementSummary();
 
@@ -461,8 +546,17 @@ namespace NeonDistrict.UI.Screens
                 row.TitleText.text = $"<b>{cfg.Title}</b>{badge}";
                 row.MetaText.text =
                     $"委托势力：{factionName} (需求≥{cfg.MinReputation} / 当前{currentRep})  |  保证金 ¥{cfg.DepositAmount:N0}  |  时限 {cfg.TimeLimitSeconds}s";
-                row.RewardText.text =
-                    $"预期黑钱 ¥{cfg.BaseDirtyReward:N0} (+潜入¥{cfg.StealthBonusDirty:N0} / +强攻¥{cfg.AssaultBonusDirty:N0})  |  合法奖金 ¥{cfg.CleanBonusCash:N0}  |  声望 +{cfg.RepGainOnSuccess}/-{cfg.RepLossOnFail}";
+                if (string.Equals(cfg.Id, ContractStateMachine.ShadowTrailContractId, StringComparison.Ordinal))
+                {
+                    var stCfg = _session.Catalog.Data?.ShadowTrail ?? new ShadowTrailConfig();
+                    row.RewardText.text =
+                        $"双分支交付：交给雇主(合法¥{stCfg.EmployerCleanReward:N0}+黑钱¥{stCfg.EmployerDirtyReward:N0}/折扣) ｜ 售予敌对(合法¥{stCfg.RivalCleanReward:N0}+黑钱¥{stCfg.RivalDirtyReward:N0}/高黑钱)";
+                }
+                else
+                {
+                    row.RewardText.text =
+                        $"预期黑钱 ¥{cfg.BaseDirtyReward:N0} (+潜入¥{cfg.StealthBonusDirty:N0} / +强攻¥{cfg.AssaultBonusDirty:N0})  |  合法奖金 ¥{cfg.CleanBonusCash:N0}  |  声望 +{cfg.RepGainOnSuccess}/-{cfg.RepLossOnFail}";
+                }
 
                 row.AcceptButton.interactable = active == null && repUnlocked;
                 row.TrackButton.interactable = true;
@@ -589,6 +683,38 @@ namespace NeonDistrict.UI.Screens
             _beginAssaultButton = ChineseUiStyleFactory.CreateButton("Btn_BeginAssault", approachRow.transform, "强攻突破 [F]", () => TriggerExecutionApproach(ContractApproach.Assault), ChineseUiStyleFactory.ButtonAccent, 13, 32f);
 
             _abortContractButton = ChineseUiStyleFactory.CreateButton("Btn_AbortActiveContract", actionsCol.transform, "中止并清算合约", () => AbortActiveContract(), ChineseUiStyleFactory.ButtonDanger, 14, 34f);
+
+            // Shadow Trail Dual-Branch Delivery Choice Panel (visible after intel acquired)
+            var choiceBox = ChineseUiStyleFactory.CreatePanel("ShadowTrailChoiceBox", contractCol, new Color(0.08f, 0.11f, 0.19f, 0.96f), ChineseUiStyleFactory.AccentCyan);
+            choiceBox.gameObject.AddComponent<LayoutElement>().minHeight = 142f;
+            ChineseUiStyleFactory.AddPanelLayout(choiceBox.gameObject, 10, 6f);
+
+            var choiceHeader = ChineseUiStyleFactory.CreateText("ShadowTrailChoiceHeader", choiceBox, "暗线情报交付抉择：对比报酬、势力声望与后续交易价格影响", 15, ChineseUiStyleFactory.AccentAmber, TextAnchor.MiddleLeft, FontStyle.Bold);
+            choiceHeader.gameObject.AddComponent<LayoutElement>().minHeight = 20f;
+
+            var branchRow = new GameObject("ShadowTrailBranchesRow", typeof(RectTransform), typeof(HorizontalLayoutGroup));
+            branchRow.transform.SetParent(choiceBox, false);
+            branchRow.AddComponent<LayoutElement>().minHeight = 104f;
+            var brLayout = branchRow.GetComponent<HorizontalLayoutGroup>();
+            brLayout.spacing = 10f;
+            brLayout.childControlWidth = true;
+            brLayout.childControlHeight = true;
+            brLayout.childForceExpandWidth = true;
+
+            var employerCard = ChineseUiStyleFactory.CreatePanel("Branch_Employer", branchRow.transform, new Color(0.05f, 0.14f, 0.16f, 0.95f), ChineseUiStyleFactory.AccentEmerald);
+            ChineseUiStyleFactory.AddPanelLayout(employerCard.gameObject, 8, 4f);
+            _employerOptionText = ChineseUiStyleFactory.CreateText("EmployerOptionText", employerCard, string.Empty, 13, ChineseUiStyleFactory.TextPrimary, TextAnchor.UpperLeft);
+            _employerOptionText.gameObject.AddComponent<LayoutElement>().flexibleHeight = 1f;
+            _deliverEmployerButton = ChineseUiStyleFactory.CreateButton("Btn_DeliverToEmployer", employerCard, "交给雇主（稳健合法收益）", () => ChooseShadowTrailDelivery(ShadowTrailDeliveryChoice.DeliverToEmployer), ChineseUiStyleFactory.ButtonAccent, 13, 30f);
+
+            var rivalCard = ChineseUiStyleFactory.CreatePanel("Branch_Rival", branchRow.transform, new Color(0.16f, 0.08f, 0.11f, 0.95f), ChineseUiStyleFactory.AccentAmber);
+            ChineseUiStyleFactory.AddPanelLayout(rivalCard.gameObject, 8, 4f);
+            _rivalOptionText = ChineseUiStyleFactory.CreateText("RivalOptionText", rivalCard, string.Empty, 13, ChineseUiStyleFactory.TextPrimary, TextAnchor.UpperLeft);
+            _rivalOptionText.gameObject.AddComponent<LayoutElement>().flexibleHeight = 1f;
+            _sellRivalButton = ChineseUiStyleFactory.CreateButton("Btn_SellToRival", rivalCard, "出售给敌对势力（高额黑钱）", () => ChooseShadowTrailDelivery(ShadowTrailDeliveryChoice.SellToRival), ChineseUiStyleFactory.ButtonDanger, 13, 30f);
+
+            _shadowTrailChoiceBox = choiceBox.gameObject;
+            _shadowTrailChoiceBox.SetActive(false);
 
             // Last settlement summary banner (Success / Abort / Vehicle Destroyed)
             var settlementBox = ChineseUiStyleFactory.CreatePanel("LastSettlementBox", contractCol, new Color(0.05f, 0.10f, 0.16f, 0.92f), ChineseUiStyleFactory.BorderSubtle);
@@ -724,6 +850,87 @@ namespace NeonDistrict.UI.Screens
                 _lastSettlementText.text =
                     $"最近结算【载具损毁/失败】{latest.Title}｜没收保证金 ¥{latest.DepositForfeited:N0} · 退还 ¥{latest.DepositRefunded:N0}{vehPart} · 载具与声望已联动惩罚";
                 _lastSettlementText.color = ChineseUiStyleFactory.AccentCrimson;
+            }
+        }
+
+        private void RefreshShadowTrailChoicePanel(ActiveContractState active, bool visible)
+        {
+            if (_shadowTrailChoiceBox == null) return;
+            _shadowTrailChoiceBox.SetActive(visible);
+            if (!visible || _session == null) return;
+
+            var stCfg = _session.Catalog?.Data?.ShadowTrail ?? new ShadowTrailConfig();
+            string employerName = ResolveFactionDisplayName(active?.FactionId, "街区商会");
+            string rivalName = ResolveFactionDisplayName(active?.RivalFactionId, "工业武装");
+
+            int empDiscPct = Mathf.RoundToInt((float)(stCfg.EmployerTradePriceDelta * 100.0));
+            int empRivalPct = Mathf.RoundToInt((float)(stCfg.EmployerRivalTradePriceDelta * 100.0));
+            _employerOptionText.text =
+                $"<b>交给雇主（{employerName}）</b>\n" +
+                $"报酬：合法奖金 ¥{stCfg.EmployerCleanReward:N0} + 黑钱 ¥{stCfg.EmployerDirtyReward:N0}\n" +
+                $"声望：{employerName} {stCfg.EmployerRepDelta:+#;-#;0} / {rivalName} {stCfg.EmployerRivalRepDelta:+#;-#;0}\n" +
+                $"后续交易价格：{employerName} {FormatPriceDeltaZh(empDiscPct)} / {rivalName} {FormatPriceDeltaZh(empRivalPct)}";
+
+            int rivalDiscPct = Mathf.RoundToInt((float)(stCfg.RivalTradePriceDelta * 100.0));
+            int rivalEmpPct = Mathf.RoundToInt((float)(stCfg.RivalEmployerTradePriceDelta * 100.0));
+            _rivalOptionText.text =
+                $"<b>出售给敌对势力（{rivalName}）</b>\n" +
+                $"报酬：合法奖金 ¥{stCfg.RivalCleanReward:N0} + 黑钱 ¥{stCfg.RivalDirtyReward:N0}\n" +
+                $"声望：{rivalName} {stCfg.RivalRepDelta:+#;-#;0} / {employerName} {stCfg.RivalEmployerRepDelta:+#;-#;0}\n" +
+                $"后续交易价格：{rivalName} {FormatPriceDeltaZh(rivalDiscPct)} / {employerName} {FormatPriceDeltaZh(rivalEmpPct)}";
+
+            if (_deliverEmployerButton != null) _deliverEmployerButton.interactable = true;
+            if (_sellRivalButton != null) _sellRivalButton.interactable = true;
+        }
+
+        private string ResolveFactionDisplayName(string factionId, string fallback)
+        {
+            if (_session != null && !string.IsNullOrWhiteSpace(factionId) &&
+                _session.Factions.TryGetStanding(factionId, out var st) && !string.IsNullOrWhiteSpace(st.DisplayName))
+            {
+                return st.DisplayName;
+            }
+            return fallback;
+        }
+
+        private static bool IsShadowTrailContract(ActiveContractState active)
+        {
+            return active != null &&
+                   (string.Equals(active.ContractId, ContractStateMachine.ShadowTrailContractId, StringComparison.Ordinal) ||
+                    active.ShadowTrailStage != ShadowTrailStage.Available);
+        }
+
+        private static string FormatPriceDeltaZh(int pct)
+        {
+            if (pct < 0) return $"{pct}% 折扣";
+            if (pct > 0) return $"+{pct}% 溢价";
+            return "无变化";
+        }
+
+        private static string FormatShadowTrailStage(ShadowTrailStage stage)
+        {
+            switch (stage)
+            {
+                case ShadowTrailStage.Accepted: return "1/6 已接取任务";
+                case ShadowTrailStage.Tailing: return "2/6 驾车尾随目标";
+                case ShadowTrailStage.StealthInvestigate: return "3/6 隐蔽调查交易";
+                case ShadowTrailStage.IntelAcquired: return "4/6 已获取情报";
+                case ShadowTrailStage.ChoicePending: return "5/6 选择交付对象";
+                case ShadowTrailStage.Extracting: return "6/6 撤离交付结算";
+                case ShadowTrailStage.Completed: return "已完成结算";
+                case ShadowTrailStage.Aborted: return "已中途放弃";
+                case ShadowTrailStage.Failed: return "追踪失败";
+                default: return "可接取";
+            }
+        }
+
+        private static string FormatShadowTrailChoice(ShadowTrailDeliveryChoice choice)
+        {
+            switch (choice)
+            {
+                case ShadowTrailDeliveryChoice.DeliverToEmployer: return "交给雇主（稳健折扣）";
+                case ShadowTrailDeliveryChoice.SellToRival: return "出售给敌对势力（高黑钱）";
+                default: return "待获取情报后抉择";
             }
         }
 

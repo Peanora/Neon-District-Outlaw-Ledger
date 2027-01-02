@@ -5,6 +5,7 @@ using NeonDistrict.Core.Models;
 using NeonDistrict.Gameplay.Combat;
 using NeonDistrict.Gameplay.Core;
 using NeonDistrict.Gameplay.Player;
+using NeonDistrict.Gameplay.Vehicles;
 using NeonDistrict.World;
 using UnityEngine;
 using UnityEngine.Animations;
@@ -12,6 +13,37 @@ using UnityEngine.Playables;
 
 namespace NeonDistrict.Gameplay.Wanted
 {
+    public enum PursuitPhase
+    {
+        None = 0,
+        VisualChase = 1,
+        AreaSearch = 2,
+        Evaded = 3
+    }
+
+    public struct DiscoveredPoliceUnitInfo
+    {
+        public string UnitId;
+        public Vector3 Position;
+        public Vector3 Forward;
+        public bool IsArmored;
+        public bool IsSwat;
+        public bool IsIntercepting;
+    }
+
+    public sealed class PursuitSnapshot
+    {
+        public PursuitPhase PursuitPhase;
+        public Vector3 LastKnownPlayerPos;
+        public float SearchRadius;
+        public float SearchRemainingTime;
+        public List<DiscoveredPoliceUnitInfo> DiscoveredPoliceUnits = new List<DiscoveredPoliceUnitInfo>();
+        public List<Vector3> ActiveRoadblockPositions = new List<Vector3>();
+        public bool IsPlayerInCover;
+        public string KnownPlayerVehicleId = string.Empty;
+        public string LastEvadeMethod = string.Empty;
+    }
+
     public sealed class PoliceVehicleUnit
     {
         public string UnitId;
@@ -19,8 +51,12 @@ namespace NeonDistrict.Gameplay.Wanted
         public bool IsArmored;
         public float MoveSpeed;
         public float SurroundAngleDeg;
+        public float SearchPatrolAngleDeg;
         public Vector3 HalfExtents = new Vector3(1.05f, 0.8f, 2.35f);
         public Vector3 CurrentMoveDir = Vector3.forward;
+        public Vector3 InterceptTarget;
+        public bool IsIntercepting;
+        public bool IsDiscovered;
         public int ObstacleAvoidanceCount;
         public Light RedLight;
         public Light BlueLight;
@@ -43,6 +79,7 @@ namespace NeonDistrict.Gameplay.Wanted
         public float FireCooldown;
         public float FireAnimTimer;
         public int ShotsFired;
+        public bool IsDiscovered;
         public bool HasActiveAnimation => HasPlayableGraph && AnimGraph.IsValid();
     }
 
@@ -50,21 +87,38 @@ namespace NeonDistrict.Gameplay.Wanted
     {
         [Header("Pursuit Rules")]
         [SerializeField] private float policeSightRange = 42f;
+        [SerializeField] private float policeDiscoveryRange = 65f;
         [SerializeField] private float swatFireRange = 28f;
         [SerializeField] private float swatFireInterval = 1.4f;
         [SerializeField] private int swatShotDamage = 8;
         [SerializeField] private float gunfireHeatCooldown = 2.5f;
         [SerializeField] private float wantedDecaySpeedMultiplier = 1.0f;
 
+        private static readonly Vector3[] CityIntersections =
+        {
+            new Vector3(0f, 0f, 0f),
+            new Vector3(0f, 0f, 36f),
+            new Vector3(0f, 0f, -36f),
+            new Vector3(36f, 0f, 0f),
+            new Vector3(-36f, 0f, 0f),
+            new Vector3(0f, 0f, 68f),
+            new Vector3(0f, 0f, -68f),
+            new Vector3(68f, 0f, 0f),
+            new Vector3(-68f, 0f, 0f)
+        };
+
         private PlayerCombatModel _combatModel;
         private WeaponCombatController _combatController;
         private ThirdPersonPlayerRig _playerRig;
         private RealisticAssetCatalog _assetCatalog;
         private UrbanAudioController _audioController;
+        private PlayerVehicleMountController _vehicleMountController;
+        private CityRoadblockDirector _roadblockDirector;
         private Transform _pursuitRoot;
 
         private readonly List<PoliceVehicleUnit> _policeVehicles = new List<PoliceVehicleUnit>();
         private readonly List<SwatPursuitUnit> _swatUnits = new List<SwatPursuitUnit>();
+        private readonly List<WorldCoverSpot> _registeredCoverSpots = new List<WorldCoverSpot>();
 
         private float _gunfireHeatTimer;
         private int _unitSerial;
@@ -73,11 +127,28 @@ namespace NeonDistrict.Gameplay.Wanted
         private CityAlertLevel _cityAlertLevel = CityAlertLevel.Low;
         private float _patrolDensityMultiplier = 1.0f;
 
+        private Vector3 _prevPlayerPos;
+        private bool _hasPrevPlayerPos;
+        private Vector3 _playerVelocity;
+        private WorldCoverSpot _activeCoverSpot;
+        private string _disguisedVehicleSignatureId = string.Empty;
+        private float _searchDurationOverride = -1f;
+
         public int CurrentWantedLevel => _combatModel != null ? _combatModel.WantedLevel : 0;
         public CityAlertLevel CurrentAlertLevel => _cityAlertLevel;
         public float PatrolDensityMultiplier => _patrolDensityMultiplier;
         public double WantedCooldownRemaining => _combatModel != null ? _combatModel.WantedCooldownRemaining : 0.0;
         public bool IsPlayerInPoliceSight { get; private set; }
+        public PursuitPhase CurrentPursuitPhase { get; private set; } = PursuitPhase.None;
+        public Vector3 LastKnownPlayerPos { get; private set; }
+        public float SearchRadius { get; private set; } = 32f;
+        public float SearchRemainingTime { get; private set; }
+        public bool IsPlayerInCover { get; private set; }
+        public string KnownPlayerVehicleId { get; private set; } = string.Empty;
+        public string LastEvadeMethod { get; private set; } = string.Empty;
+        public bool IsVehicleDisguised { get; private set; }
+        public int VehicleSwitchEvadeBonusCount { get; private set; }
+        public Vector3 CurrentPlayerVelocity => _playerVelocity;
         public int ActivePoliceVehicleCount => _policeVehicles.Count;
         public int ActiveSwatCount => _swatUnits.Count;
         public IReadOnlyList<PoliceVehicleUnit> PoliceVehicles => _policeVehicles;
@@ -90,6 +161,7 @@ namespace NeonDistrict.Gameplay.Wanted
 
         public event Action<int, int, string> OnWantedLevelChanged;
         public event Action<bool> OnPoliceSightChanged;
+        public event Action<PursuitPhase, PursuitPhase> OnPursuitPhaseChanged;
         public event Action OnEscapedPursuit;
 
         public void Initialize(
@@ -97,7 +169,9 @@ namespace NeonDistrict.Gameplay.Wanted
             WeaponCombatController combatController,
             ThirdPersonPlayerRig playerRig,
             RealisticAssetCatalog assetCatalog,
-            UrbanAudioController audioController = null)
+            UrbanAudioController audioController = null,
+            PlayerVehicleMountController vehicleMountController = null,
+            CityRoadblockDirector roadblockDirector = null)
         {
             DetachListeners();
 
@@ -106,6 +180,8 @@ namespace NeonDistrict.Gameplay.Wanted
             _playerRig = playerRig;
             _assetCatalog = assetCatalog;
             _audioController = audioController;
+            BindVehicleMountEvents(vehicleMountController ?? FindFirstObjectByType<PlayerVehicleMountController>());
+            _roadblockDirector = roadblockDirector ?? FindFirstObjectByType<CityRoadblockDirector>();
 
             if (_pursuitRoot == null)
             {
@@ -117,6 +193,18 @@ namespace NeonDistrict.Gameplay.Wanted
             _lastKnownWantedLevel = _combatModel.WantedLevel;
             _lastSightState = false;
             IsPlayerInPoliceSight = false;
+            _hasPrevPlayerPos = false;
+            _playerVelocity = Vector3.zero;
+            _activeCoverSpot = null;
+            IsPlayerInCover = false;
+            IsVehicleDisguised = false;
+            _disguisedVehicleSignatureId = string.Empty;
+            KnownPlayerVehicleId = string.Empty;
+            LastEvadeMethod = string.Empty;
+            LastKnownPlayerPos = GetPlayerPosition();
+            SearchRadius = ComputeSearchRadius(Mathf.Max(1, _combatModel.WantedLevel));
+            SearchRemainingTime = _combatModel.WantedLevel > 0 ? ComputeSearchDuration(_combatModel.WantedLevel) : 0f;
+            CurrentPursuitPhase = _combatModel.WantedLevel > 0 ? PursuitPhase.VisualChase : PursuitPhase.None;
 
             if (_combatController != null)
             {
@@ -125,6 +213,138 @@ namespace NeonDistrict.Gameplay.Wanted
             }
 
             ReconcilePursuitUnits();
+        }
+
+        public void BindVehicleMountController(PlayerVehicleMountController mountController)
+        {
+            BindVehicleMountEvents(mountController);
+        }
+
+        public void BindRoadblockDirector(CityRoadblockDirector roadblockDirector)
+        {
+            _roadblockDirector = roadblockDirector;
+        }
+
+        public List<WorldCoverSpot> BindCoverSpots(IEnumerable<WorldCoverSpotMetadata> metadata, Transform parent = null)
+        {
+            var bound = WorldCoverSpot.BindFromMetadata(metadata, parent != null ? parent : transform);
+            RegisterCoverSpots(bound);
+            return bound;
+        }
+
+        public void RegisterCoverSpots(IEnumerable<WorldCoverSpot> spots)
+        {
+            _registeredCoverSpots.Clear();
+            if (spots == null) return;
+            foreach (var spot in spots)
+            {
+                if (spot != null && !_registeredCoverSpots.Contains(spot))
+                {
+                    _registeredCoverSpots.Add(spot);
+                }
+            }
+        }
+
+        public void SetSearchDurationOverride(float seconds)
+        {
+            _searchDurationOverride = seconds > 0f ? seconds : -1f;
+        }
+
+        public Vector3 ComputeInterceptPoint(Vector3 playerPos, Vector3 playerVelocity)
+        {
+            Vector3 flatVel = new Vector3(playerVelocity.x, 0f, playerVelocity.z);
+            float speed = flatVel.magnitude;
+            if (speed < 1.2f)
+            {
+                return ClampToWorld(playerPos);
+            }
+
+            Vector3 moveDir = flatVel / speed;
+            float bestDist = float.MaxValue;
+            Vector3 bestIntersection = Vector3.zero;
+            bool foundIntersection = false;
+
+            for (int i = 0; i < CityIntersections.Length; i++)
+            {
+                Vector3 candidate = CityIntersections[i];
+                Vector3 toCandidate = candidate - playerPos;
+                toCandidate.y = 0f;
+                float dist = toCandidate.magnitude;
+                if (dist < 10f || dist > 54f) continue;
+
+                float alignment = Vector3.Dot(toCandidate / dist, moveDir);
+                if (alignment >= 0.45f && dist < bestDist)
+                {
+                    bestDist = dist;
+                    bestIntersection = candidate;
+                    foundIntersection = true;
+                }
+            }
+
+            if (foundIntersection)
+            {
+                return ClampToWorld(bestIntersection);
+            }
+
+            float leadDist = Mathf.Clamp(speed * 2.4f, 14f, 34f);
+            return ClampToWorld(playerPos + moveDir * leadDist);
+        }
+
+        public PursuitSnapshot GetPursuitSnapshot()
+        {
+            if (_roadblockDirector == null)
+            {
+                _roadblockDirector = FindFirstObjectByType<CityRoadblockDirector>();
+            }
+
+            var snapshot = new PursuitSnapshot
+            {
+                PursuitPhase = CurrentPursuitPhase,
+                LastKnownPlayerPos = LastKnownPlayerPos,
+                SearchRadius = SearchRadius,
+                SearchRemainingTime = SearchRemainingTime,
+                IsPlayerInCover = IsPlayerInCover,
+                KnownPlayerVehicleId = KnownPlayerVehicleId ?? string.Empty,
+                LastEvadeMethod = LastEvadeMethod ?? string.Empty
+            };
+
+            for (int i = 0; i < _policeVehicles.Count; i++)
+            {
+                var car = _policeVehicles[i];
+                if (car == null || car.RootObject == null || !car.IsDiscovered) continue;
+                snapshot.DiscoveredPoliceUnits.Add(new DiscoveredPoliceUnitInfo
+                {
+                    UnitId = car.UnitId,
+                    Position = car.RootObject.transform.position,
+                    Forward = car.RootObject.transform.forward,
+                    IsArmored = car.IsArmored,
+                    IsSwat = false,
+                    IsIntercepting = car.IsIntercepting
+                });
+            }
+
+            for (int i = 0; i < _swatUnits.Count; i++)
+            {
+                var swat = _swatUnits[i];
+                if (swat == null || swat.RootObject == null || !swat.IsDiscovered) continue;
+                if (swat.CombatActor != null && !swat.CombatActor.IsAlive) continue;
+                snapshot.DiscoveredPoliceUnits.Add(new DiscoveredPoliceUnitInfo
+                {
+                    UnitId = swat.UnitId,
+                    Position = swat.RootObject.transform.position,
+                    Forward = swat.RootObject.transform.forward,
+                    IsArmored = false,
+                    IsSwat = true,
+                    IsIntercepting = false
+                });
+            }
+
+            if (_roadblockDirector != null)
+            {
+                snapshot.ActiveRoadblockPositions.AddRange(_roadblockDirector.GetActiveRoadblockPositions());
+            }
+
+            return snapshot;
         }
 
         public void SetDecaySpeedMultiplier(float multiplier)
@@ -196,6 +416,21 @@ namespace NeonDistrict.Gameplay.Wanted
             int next = _combatModel.AddWantedHeat(starDelta, reason);
             _lastKnownWantedLevel = next;
 
+            if (next > 0)
+            {
+                LastKnownPlayerPos = GetPlayerPosition();
+                string currentVehicleSig = GetCurrentPlayerVehicleSignatureId();
+                if (prev == 0 || !string.IsNullOrEmpty(currentVehicleSig))
+                {
+                    KnownPlayerVehicleId = currentVehicleSig;
+                }
+                IsVehicleDisguised = false;
+                _disguisedVehicleSignatureId = string.Empty;
+                SearchRadius = ComputeSearchRadius(next);
+                SearchRemainingTime = ComputeSearchDuration(next);
+                SetPursuitPhase(PursuitPhase.VisualChase);
+            }
+
             ReconcilePursuitUnits();
             if (next != prev)
             {
@@ -210,7 +445,13 @@ namespace NeonDistrict.Gameplay.Wanted
             int prev = _combatModel.WantedLevel;
             _combatModel.ClearWanted(reason);
             _lastKnownWantedLevel = 0;
-            IsPlayerInPoliceSight = false;
+            SetSightState(false);
+            SearchRemainingTime = 0f;
+            IsVehicleDisguised = false;
+            _disguisedVehicleSignatureId = string.Empty;
+            KnownPlayerVehicleId = string.Empty;
+            ClearActiveCoverOccupancy();
+            SetPursuitPhase(PursuitPhase.None);
             ClearAllPursuitUnits();
 
             if (prev > 0)
@@ -269,50 +510,104 @@ namespace NeonDistrict.Gameplay.Wanted
                 _gunfireHeatTimer = Mathf.Max(0f, _gunfireHeatTimer - dt);
             }
 
+            if (_vehicleMountController == null)
+            {
+                BindVehicleMountEvents(FindFirstObjectByType<PlayerVehicleMountController>());
+            }
+
+            Vector3 playerPos = GetPlayerPosition();
+            UpdatePlayerVelocity(playerPos, dt);
+            EvaluatePlayerCoverState(playerPos);
+
             int wanted = _combatModel.WantedLevel;
             if (wanted <= 0)
             {
                 if (GetAmbientAlertPatrolCount() > 0)
                 {
                     ReconcilePursuitUnits();
-                    UpdatePoliceVehicles(dt, GetPlayerPosition(), isAmbientPatrol: true);
+                    UpdatePoliceVehicles(dt, playerPos, isAmbientPatrol: true);
+                    UpdateUnitDiscovery(playerPos, isActivePursuit: false);
                 }
                 else if (_policeVehicles.Count > 0 || _swatUnits.Count > 0)
                 {
                     ClearAllPursuitUnits();
                 }
                 SetSightState(false);
+                SearchRemainingTime = 0f;
+                if (CurrentPursuitPhase == PursuitPhase.VisualChase || CurrentPursuitPhase == PursuitPhase.AreaSearch)
+                {
+                    SetPursuitPhase(PursuitPhase.None);
+                }
                 _lastKnownWantedLevel = 0;
                 return;
             }
 
             ReconcilePursuitUnits();
 
-            Vector3 playerPos = GetPlayerPosition();
-            UpdatePoliceVehicles(dt, playerPos, isAmbientPatrol: false);
-            UpdateSwatUnits(dt, playerPos);
+            // Check vehicle switch out-of-sight disguise while in AreaSearch
+            if (CurrentPursuitPhase == PursuitPhase.AreaSearch)
+            {
+                EvaluateOutOfSightVehicleSwitch();
+            }
 
             bool inSight = EvaluatePoliceSight(playerPos);
             SetSightState(inSight);
 
+            if (inSight)
+            {
+                LastKnownPlayerPos = playerPos;
+                string sightedVehicleSig = GetCurrentPlayerVehicleSignatureId();
+                if (!string.IsNullOrEmpty(sightedVehicleSig))
+                {
+                    KnownPlayerVehicleId = sightedVehicleSig;
+                }
+                IsVehicleDisguised = false;
+                _disguisedVehicleSignatureId = string.Empty;
+                SearchRadius = ComputeSearchRadius(wanted);
+                SearchRemainingTime = ComputeSearchDuration(wanted);
+                SetPursuitPhase(PursuitPhase.VisualChase);
+            }
+            else
+            {
+                if (CurrentPursuitPhase != PursuitPhase.AreaSearch)
+                {
+                    SearchRadius = ComputeSearchRadius(wanted);
+                    if (SearchRemainingTime <= 0f)
+                    {
+                        SearchRemainingTime = ComputeSearchDuration(wanted);
+                    }
+                    SetPursuitPhase(PursuitPhase.AreaSearch);
+                    EvaluateOutOfSightVehicleSwitch();
+                }
+            }
+
+            UpdatePoliceVehicles(dt, playerPos, isAmbientPatrol: false);
+            UpdateSwatUnits(dt, playerPos);
+            UpdateUnitDiscovery(playerPos, isActivePursuit: true);
+
+            if (inSight)
+            {
+                _combatModel.TickWantedCooldown(dt * wantedDecaySpeedMultiplier, outOfPoliceSight: false);
+                return;
+            }
+
+            float evadeRate = ComputeAreaSearchEvadeRate(playerPos);
+            float effectiveDelta = dt * wantedDecaySpeedMultiplier * evadeRate;
+            SearchRemainingTime = Mathf.Max(0f, SearchRemainingTime - effectiveDelta);
+
             int beforeDecay = _combatModel.WantedLevel;
-            int afterDecay = _combatModel.TickWantedCooldown(dt * wantedDecaySpeedMultiplier, outOfPoliceSight: !inSight);
-            if (afterDecay != beforeDecay)
+            int afterDecay = _combatModel.TickWantedCooldown(effectiveDelta, outOfPoliceSight: true);
+            if (afterDecay != beforeDecay && afterDecay > 0)
             {
                 _lastKnownWantedLevel = afterDecay;
+                SearchRadius = ComputeSearchRadius(afterDecay);
                 OnWantedLevelChanged?.Invoke(beforeDecay, afterDecay, "WantedCooldownDecay");
+                ReconcilePursuitUnits();
+            }
 
-                if (afterDecay <= 0)
-                {
-                    EscapeCompletedCount++;
-                    SetSightState(false);
-                    ClearAllPursuitUnits();
-                    OnEscapedPursuit?.Invoke();
-                }
-                else
-                {
-                    ReconcilePursuitUnits();
-                }
+            if (SearchRemainingTime <= 0f || afterDecay <= 0)
+            {
+                CompletePursuitEvasion(beforeDecay);
             }
         }
 
@@ -481,8 +776,12 @@ namespace NeonDistrict.Gameplay.Wanted
                 IsArmored = armored,
                 MoveSpeed = armored ? 9.5f : 12.5f,
                 SurroundAngleDeg = angleDeg,
+                SearchPatrolAngleDeg = angleDeg,
                 HalfExtents = halfExtents,
                 CurrentMoveDir = root.transform.forward,
+                InterceptTarget = playerPos,
+                IsIntercepting = (index % 2 == 0),
+                IsDiscovered = CurrentWantedLevel > 0,
                 RedLight = redLight,
                 BlueLight = blueLight,
                 SirenPhase = index * 1.1f
@@ -569,7 +868,8 @@ namespace NeonDistrict.Gameplay.Wanted
                 CombatActor = actor,
                 Controller = controller,
                 MoveSpeed = 4.2f + wantedStars * 0.25f,
-                FireCooldown = swatFireInterval * (0.6f + (index % 3) * 0.25f)
+                FireCooldown = swatFireInterval * (0.6f + (index % 3) * 0.25f),
+                IsDiscovered = true
             };
 
             if (model != null)
@@ -623,12 +923,17 @@ namespace NeonDistrict.Gameplay.Wanted
 
         private void UpdatePoliceVehicles(float dt, Vector3 playerPos, bool isAmbientPatrol = false)
         {
+            Vector3 flatVel = new Vector3(_playerVelocity.x, 0f, _playerVelocity.z);
+            float playerSpeed = flatVel.magnitude;
+            Vector3 interceptPoint = ComputeInterceptPoint(playerPos, _playerVelocity);
+            bool inAreaSearch = !isAmbientPatrol && CurrentPursuitPhase == PursuitPhase.AreaSearch;
+
             for (int i = 0; i < _policeVehicles.Count; i++)
             {
                 var car = _policeVehicles[i];
                 if (car.RootObject == null) continue;
 
-                car.SirenPhase += dt * (isAmbientPatrol ? 4.5f : 7.5f);
+                car.SirenPhase += dt * (isAmbientPatrol ? 4.5f : (inAreaSearch ? 5.5f : 7.5f));
                 bool redOn = Mathf.Sin(car.SirenPhase) >= 0f;
                 if (car.RedLight != null) car.RedLight.intensity = redOn ? (isAmbientPatrol ? 8f : 14f) : 0.5f;
                 if (car.BlueLight != null) car.BlueLight.intensity = redOn ? 0.5f : (isAmbientPatrol ? 8f : 14f);
@@ -636,14 +941,38 @@ namespace NeonDistrict.Gameplay.Wanted
                 Vector3 target;
                 if (isAmbientPatrol)
                 {
+                    car.IsIntercepting = false;
                     car.SurroundAngleDeg = (car.SurroundAngleDeg + dt * 14f) % 360f;
                     float patrolRadius = 32f + (i % 2) * 14f;
                     target = ClampToWorld(Quaternion.Euler(0f, car.SurroundAngleDeg, 0f) * Vector3.forward * patrolRadius);
                 }
+                else if (inAreaSearch)
+                {
+                    car.IsIntercepting = false;
+                    float orbitDir = (i % 2 == 0) ? 1f : -1f;
+                    car.SearchPatrolAngleDeg = (car.SearchPatrolAngleDeg + orbitDir * dt * 24f) % 360f;
+                    float patrolRadius = Mathf.Clamp(SearchRadius * (0.45f + (i % 3) * 0.2f), 8f, Mathf.Max(10f, SearchRadius * 0.9f));
+                    Vector3 searchOffset = Quaternion.Euler(0f, car.SearchPatrolAngleDeg, 0f) * Vector3.forward * patrolRadius;
+                    target = ClampToWorld(LastKnownPlayerPos + searchOffset);
+                    car.InterceptTarget = target;
+                }
                 else
                 {
-                    Vector3 surroundOffset = Quaternion.Euler(0f, car.SurroundAngleDeg, 0f) * Vector3.forward * 11f;
-                    target = ClampToWorld(playerPos + surroundOffset);
+                    bool shouldIntercept = (i % 2 == 0) && playerSpeed >= 1.2f;
+                    car.IsIntercepting = shouldIntercept;
+                    if (shouldIntercept)
+                    {
+                        Vector3 lateralFlank = Quaternion.Euler(0f, 90f * ((i / 2) % 2 == 0 ? 1f : -1f), 0f) * (flatVel / playerSpeed) * 4.5f;
+                        target = ClampToWorld(interceptPoint + (i == 0 ? Vector3.zero : lateralFlank));
+                        car.InterceptTarget = target;
+                    }
+                    else
+                    {
+                        Vector3 predictedPos = playerPos + flatVel * 1.2f;
+                        Vector3 surroundOffset = Quaternion.Euler(0f, car.SurroundAngleDeg, 0f) * Vector3.forward * 11f;
+                        target = ClampToWorld(predictedPos + surroundOffset);
+                        car.InterceptTarget = target;
+                    }
                 }
                 Vector3 pos = car.RootObject.transform.position;
                 Vector3 toTarget = target - pos;
@@ -703,24 +1032,28 @@ namespace NeonDistrict.Gameplay.Wanted
                 }
 
                 Vector3 pos = swat.RootObject.transform.position;
-                Vector3 toPlayer = playerPos - pos;
-                Vector3 flatToPlayer = new Vector3(toPlayer.x, 0f, toPlayer.z);
-                float dist = flatToPlayer.magnitude;
-                bool hasLos = dist <= swatFireRange && HasLineOfSightToPlayer(swat.RootObject.transform, playerPos);
+                bool inAreaSearch = CurrentPursuitPhase == PursuitPhase.AreaSearch;
+                Vector3 targetPos = inAreaSearch ? LastKnownPlayerPos : playerPos;
+                Vector3 toTarget = targetPos - pos;
+                Vector3 flatToTarget = new Vector3(toTarget.x, 0f, toTarget.z);
+                float distToTarget = flatToTarget.magnitude;
+                float distToPlayer = Vector2.Distance(new Vector2(playerPos.x, playerPos.z), new Vector2(pos.x, pos.z));
+                bool hasLos = distToPlayer <= swatFireRange && HasLineOfSightToPlayer(swat.RootObject.transform, playerPos);
 
                 Vector3 desiredHorizontalMove = Vector3.zero;
-                if (dist > 0.1f)
+                if (distToTarget > 0.1f)
                 {
-                    Vector3 dirToPlayer = flatToPlayer / dist;
-                    Vector3 faceDir = dirToPlayer;
+                    Vector3 dirToTarget = flatToTarget / distToTarget;
+                    Vector3 faceDir = dirToTarget;
+                    float stopRange = inAreaSearch ? 5.5f : 13.5f;
 
-                    if (dist > 13.5f || !hasLos)
+                    if (distToTarget > stopRange || (!inAreaSearch && !hasLos))
                     {
                         float stepDist = swat.MoveSpeed * dt;
                         Vector3 steeredDir = ResolveObstacleSteerDirection(
                             swat.RootObject.transform,
                             pos + Vector3.up * 0.9f,
-                            dirToPlayer,
+                            dirToTarget,
                             probeRadius: 0.42f,
                             probeDistance: Mathf.Max(stepDist + 1.4f, 2.6f),
                             out _,
@@ -769,7 +1102,7 @@ namespace NeonDistrict.Gameplay.Wanted
                 swat.CurrentMoveSpeed = actualSpeed;
 
                 swat.FireCooldown -= dt;
-                if (swat.FireCooldown <= 0f && dist <= swatFireRange && hasLos)
+                if (swat.FireCooldown <= 0f && distToPlayer <= swatFireRange && hasLos)
                 {
                     swat.FireCooldown = swatFireInterval;
                     swat.FireAnimTimer = 0.35f;
@@ -786,7 +1119,7 @@ namespace NeonDistrict.Gameplay.Wanted
                     }
                 }
 
-                UpdateSwatAnimationWeights(swat, dt, actualSpeed, dist, hasLos);
+                UpdateSwatAnimationWeights(swat, dt, actualSpeed, distToPlayer, hasLos);
             }
         }
 
@@ -969,13 +1302,23 @@ namespace NeonDistrict.Gameplay.Wanted
 
         private bool HasLineOfSightToPlayer(Transform observer, Vector3 playerPos)
         {
-            Vector3 from = observer.position + Vector3.up * 1.45f;
-            Vector3 to = playerPos + Vector3.up * 1.25f;
-            float dist = Vector3.Distance(from, to);
-            if (dist > policeSightRange)
+            if (IsPlayerInCover && _activeCoverSpot != null && _activeCoverSpot.ConcealsFrom(observer.position, playerPos))
             {
                 return false;
             }
+
+            Vector3 from = observer.position + Vector3.up * 1.45f;
+            Vector3 to = playerPos + Vector3.up * 1.25f;
+            float dist = Vector3.Distance(from, to);
+            float effectiveSightRange = IsVehicleDisguised ? policeSightRange * 0.35f : policeSightRange;
+            if (dist > effectiveSightRange)
+            {
+                return false;
+            }
+
+            Transform drivenVehicleRoot = _vehicleMountController != null && _vehicleMountController.TryGetDrivenVehicle(out var drivenVehicle)
+                ? drivenVehicle.transform
+                : null;
 
             Vector3 dir = (to - from) / Mathf.Max(0.001f, dist);
             var hits = Physics.RaycastAll(from, dir, dist, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore);
@@ -985,11 +1328,280 @@ namespace NeonDistrict.Gameplay.Wanted
                 if (col == null) continue;
                 if (col.transform.IsChildOf(observer)) continue;
                 if (_playerRig != null && col.transform.IsChildOf(_playerRig.transform)) continue;
+                if (drivenVehicleRoot != null && col.transform.IsChildOf(drivenVehicleRoot)) continue;
                 if (_pursuitRoot != null && col.transform.IsChildOf(_pursuitRoot)) continue;
                 return false;
             }
 
             return true;
+        }
+
+        private void UpdatePlayerVelocity(Vector3 playerPos, float dt)
+        {
+            if (_vehicleMountController != null && _vehicleMountController.IsMounted)
+            {
+                Vector3 v = _vehicleMountController.CurrentVelocity;
+                _playerVelocity = new Vector3(v.x, 0f, v.z);
+                _prevPlayerPos = playerPos;
+                _hasPrevPlayerPos = true;
+                return;
+            }
+
+            if (_hasPrevPlayerPos && dt > 0.0001f)
+            {
+                Vector3 rawVel = (playerPos - _prevPlayerPos) / dt;
+                rawVel.y = 0f;
+                // Ignore large single-frame teleports
+                if (rawVel.magnitude > 60f)
+                {
+                    _playerVelocity = Vector3.zero;
+                }
+                else
+                {
+                    _playerVelocity = Vector3.Lerp(_playerVelocity, rawVel, Mathf.Clamp01(10f * dt));
+                }
+            }
+            else
+            {
+                _playerVelocity = Vector3.zero;
+            }
+
+            _prevPlayerPos = playerPos;
+            _hasPrevPlayerPos = true;
+        }
+
+        private void EvaluatePlayerCoverState(Vector3 playerPos)
+        {
+            if (IsPlayerMounted())
+            {
+                ClearActiveCoverOccupancy();
+                return;
+            }
+
+            WorldCoverSpot matched = null;
+            for (int i = 0; i < _registeredCoverSpots.Count; i++)
+            {
+                var spot = _registeredCoverSpots[i];
+                if (spot != null && spot.isActiveAndEnabled && spot.ContainsPoint(playerPos))
+                {
+                    matched = spot;
+                    break;
+                }
+            }
+
+            if (matched == null)
+            {
+                matched = WorldCoverSpot.FindContainingSpot(playerPos);
+            }
+
+            if (_activeCoverSpot != null && _activeCoverSpot != matched)
+            {
+                _activeCoverSpot.SetOccupied(false);
+            }
+
+            _activeCoverSpot = matched;
+            IsPlayerInCover = matched != null;
+            if (_activeCoverSpot != null)
+            {
+                _activeCoverSpot.SetOccupied(true);
+            }
+        }
+
+        private void ClearActiveCoverOccupancy()
+        {
+            if (_activeCoverSpot != null)
+            {
+                _activeCoverSpot.SetOccupied(false);
+                _activeCoverSpot = null;
+            }
+            IsPlayerInCover = false;
+        }
+
+        private void EvaluateOutOfSightVehicleSwitch(string overrideSignatureId = null)
+        {
+            string currentSig = !string.IsNullOrEmpty(overrideSignatureId)
+                ? overrideSignatureId
+                : GetCurrentPlayerVehicleSignatureId();
+            if (string.IsNullOrEmpty(currentSig)) return;
+            if (string.Equals(currentSig, KnownPlayerVehicleId, StringComparison.Ordinal)) return;
+
+            if (!IsVehicleDisguised || !string.Equals(_disguisedVehicleSignatureId, currentSig, StringComparison.Ordinal))
+            {
+                IsVehicleDisguised = true;
+                _disguisedVehicleSignatureId = currentSig;
+                VehicleSwitchEvadeBonusCount++;
+                SearchRemainingTime *= 0.55f;
+            }
+        }
+
+        private void BindVehicleMountEvents(PlayerVehicleMountController mountController)
+        {
+            if (_vehicleMountController != null)
+            {
+                _vehicleMountController.OnVehicleSignatureChanged -= HandleVehicleSignatureChanged;
+            }
+
+            _vehicleMountController = mountController;
+            if (_vehicleMountController != null)
+            {
+                _vehicleMountController.OnVehicleSignatureChanged += HandleVehicleSignatureChanged;
+            }
+        }
+
+        private void HandleVehicleSignatureChanged(string previousSig, string currentSig, RealisticVehicleController vehicle)
+        {
+            if (_combatModel == null || _combatModel.WantedLevel <= 0)
+            {
+                return;
+            }
+
+            if (string.IsNullOrEmpty(currentSig))
+            {
+                IsVehicleDisguised = false;
+                _disguisedVehicleSignatureId = string.Empty;
+                return;
+            }
+
+            Vector3 playerPos = GetPlayerPosition();
+            if (CurrentPursuitPhase == PursuitPhase.AreaSearch)
+            {
+                EvaluateOutOfSightVehicleSwitch(currentSig);
+            }
+            else if (!EvaluatePoliceSight(playerPos))
+            {
+                SearchRadius = ComputeSearchRadius(_combatModel.WantedLevel);
+                if (SearchRemainingTime <= 0f)
+                {
+                    SearchRemainingTime = ComputeSearchDuration(_combatModel.WantedLevel);
+                }
+                SetPursuitPhase(PursuitPhase.AreaSearch);
+                EvaluateOutOfSightVehicleSwitch(currentSig);
+            }
+            else
+            {
+                KnownPlayerVehicleId = currentSig;
+                IsVehicleDisguised = false;
+                _disguisedVehicleSignatureId = string.Empty;
+            }
+        }
+
+        private float ComputeAreaSearchEvadeRate(Vector3 playerPos)
+        {
+            float rate = 1.0f;
+            if (IsVehicleDisguised)
+            {
+                rate = Mathf.Max(rate, 2.5f);
+            }
+            if (IsPlayerInCover)
+            {
+                rate = Mathf.Max(rate, 2.2f);
+            }
+
+            float flatDistFromLastKnown = Vector2.Distance(
+                new Vector2(playerPos.x, playerPos.z),
+                new Vector2(LastKnownPlayerPos.x, LastKnownPlayerPos.z));
+            if (flatDistFromLastKnown > SearchRadius)
+            {
+                rate = Mathf.Max(rate, 1.8f);
+            }
+
+            return rate;
+        }
+
+        private void CompletePursuitEvasion(int previousWanted)
+        {
+            if (IsVehicleDisguised)
+            {
+                LastEvadeMethod = "VehicleSwitch";
+            }
+            else if (IsPlayerInCover)
+            {
+                LastEvadeMethod = "CoverConcealment";
+            }
+            else
+            {
+                LastEvadeMethod = "DetourExhaustSearch";
+            }
+
+            int beforeClear = _combatModel.WantedLevel;
+            if (beforeClear > 0)
+            {
+                _combatModel.ClearWanted("PursuitEvaded:" + LastEvadeMethod);
+            }
+
+            _lastKnownWantedLevel = 0;
+            SearchRemainingTime = 0f;
+            IsVehicleDisguised = false;
+            _disguisedVehicleSignatureId = string.Empty;
+            KnownPlayerVehicleId = string.Empty;
+            EscapeCompletedCount++;
+            SetSightState(false);
+            ClearAllPursuitUnits();
+            SetPursuitPhase(PursuitPhase.Evaded);
+
+            int reportPrev = beforeClear > 0 ? beforeClear : previousWanted;
+            if (reportPrev > 0)
+            {
+                OnWantedLevelChanged?.Invoke(reportPrev, 0, "PursuitEvaded:" + LastEvadeMethod);
+            }
+
+            OnEscapedPursuit?.Invoke();
+        }
+
+        private void UpdateUnitDiscovery(Vector3 playerPos, bool isActivePursuit)
+        {
+            float discoverySqr = policeDiscoveryRange * policeDiscoveryRange;
+            for (int i = 0; i < _policeVehicles.Count; i++)
+            {
+                var car = _policeVehicles[i];
+                if (car == null || car.RootObject == null) continue;
+                if (isActivePursuit || (car.RootObject.transform.position - playerPos).sqrMagnitude <= discoverySqr)
+                {
+                    car.IsDiscovered = true;
+                }
+            }
+
+            for (int i = 0; i < _swatUnits.Count; i++)
+            {
+                var swat = _swatUnits[i];
+                if (swat == null || swat.RootObject == null) continue;
+                if (isActivePursuit || (swat.RootObject.transform.position - playerPos).sqrMagnitude <= discoverySqr)
+                {
+                    swat.IsDiscovered = true;
+                }
+            }
+        }
+
+        private void SetPursuitPhase(PursuitPhase nextPhase)
+        {
+            if (CurrentPursuitPhase == nextPhase) return;
+            PursuitPhase prev = CurrentPursuitPhase;
+            CurrentPursuitPhase = nextPhase;
+            OnPursuitPhaseChanged?.Invoke(prev, nextPhase);
+        }
+
+        private float ComputeSearchRadius(int wantedStars)
+        {
+            return Mathf.Clamp(24f + Mathf.Max(1, wantedStars) * 6f, 24f, 54f);
+        }
+
+        private float ComputeSearchDuration(int wantedStars)
+        {
+            if (_searchDurationOverride > 0f)
+            {
+                return _searchDurationOverride;
+            }
+            return Mathf.Clamp(12f + Mathf.Max(1, wantedStars) * 4f, 12f, 32f);
+        }
+
+        private bool IsPlayerMounted()
+        {
+            return _vehicleMountController != null && _vehicleMountController.IsMounted;
+        }
+
+        private string GetCurrentPlayerVehicleSignatureId()
+        {
+            return _vehicleMountController != null ? _vehicleMountController.CurrentVehicleSignatureId : string.Empty;
         }
 
         private void HandlePlayerWeaponFired(FireWeaponResult result, WeaponHitInfo hitInfo)
@@ -1099,6 +1711,11 @@ namespace NeonDistrict.Gameplay.Wanted
             {
                 _combatController.OnWeaponFired -= HandlePlayerWeaponFired;
                 _combatController.OnTargetHit -= HandlePlayerTargetHit;
+            }
+            if (_vehicleMountController != null)
+            {
+                _vehicleMountController.OnVehicleSignatureChanged -= HandleVehicleSignatureChanged;
+                _vehicleMountController = null;
             }
         }
 

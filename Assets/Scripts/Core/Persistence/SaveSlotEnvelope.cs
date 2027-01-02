@@ -111,6 +111,9 @@ namespace NeonDistrict.Core.Persistence
         public float? RemainingTimeSeconds { get; set; }
         public ContractStage Stage { get; set; }
         public GarageHeistStage GarageHeistStage { get; set; }
+        public ShadowTrailStage ShadowTrailStage { get; set; }
+        public ShadowTrailDeliveryChoice ShadowTrailChoice { get; set; }
+        public ShadowTrailContractState ShadowTrail { get; set; }
         public ContractApproach Approach { get; set; }
         public AccountType DepositAccount { get; set; }
         public long LockedDeposit { get; set; }
@@ -139,6 +142,7 @@ namespace NeonDistrict.Core.Persistence
         public CityAlertState CityAlert { get; set; }
         public List<VehicleUpgradeAndInsuranceState> VehicleUpgrades { get; set; }
         public WeatherLightingState WeatherState { get; set; }
+        public List<TradePriceModifierEntry> TradePriceModifiers { get; set; }
 
         public GameSaveSnapshot()
         {
@@ -154,6 +158,7 @@ namespace NeonDistrict.Core.Persistence
             CityAlert = CreateDefaultCityAlertState();
             VehicleUpgrades = new List<VehicleUpgradeAndInsuranceState>();
             WeatherState = WeatherLightingState.CreateDefault(WeatherMode.ClearDusk);
+            TradePriceModifiers = new List<TradePriceModifierEntry>();
         }
 
         internal static CityAlertState CreateDefaultCityAlertState()
@@ -169,6 +174,8 @@ namespace NeonDistrict.Core.Persistence
                 BlackMarketFeeSurcharge = 0.0,
                 RoadblockCount = 0,
                 PatrolDensityMultiplier = 1.0,
+                PedestrianDensityMultiplier = 1.0,
+                TrafficDensityMultiplier = 1.0,
                 RestrictedItemIds = new List<string>()
             };
         }
@@ -643,6 +650,23 @@ namespace NeonDistrict.Core.Persistence
                 }
             }
 
+            var tradeModifiersList = new List<object>();
+            if (s.TradePriceModifiers != null)
+            {
+                for (int i = 0; i < s.TradePriceModifiers.Count; i++)
+                {
+                    TradePriceModifierEntry tm = s.TradePriceModifiers[i];
+                    if (tm == null || string.IsNullOrWhiteSpace(tm.FactionId)) continue;
+                    tradeModifiersList.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        { "factionId", tm.FactionId },
+                        { "rateDelta", tm.RateDelta },
+                        { "sourceReason", tm.SourceReason ?? string.Empty },
+                        { "lastUpdatedRunId", tm.LastUpdatedRunId ?? string.Empty }
+                    });
+                }
+            }
+
             return new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 { "slotIndex", s.SlotIndex },
@@ -684,7 +708,8 @@ namespace NeonDistrict.Core.Persistence
                 { "events", eventsList },
                 { "cityAlert", CityAlertToMap(s.CityAlert ?? GameSaveSnapshot.CreateDefaultCityAlertState()) },
                 { "vehicleUpgrades", vehicleUpgradesList },
-                { "weatherState", WeatherStateToMap(s.WeatherState ?? WeatherLightingState.CreateDefault(WeatherMode.ClearDusk)) }
+                { "weatherState", WeatherStateToMap(s.WeatherState ?? WeatherLightingState.CreateDefault(WeatherMode.ClearDusk)) },
+                { "tradePriceModifiers", tradeModifiersList }
             };
         }
 
@@ -710,6 +735,8 @@ namespace NeonDistrict.Core.Persistence
                 { "blackMarketFeeSurcharge", alert.BlackMarketFeeSurcharge },
                 { "roadblockCount", alert.RoadblockCount },
                 { "patrolDensityMultiplier", alert.PatrolDensityMultiplier },
+                { "pedestrianDensityMultiplier", alert.PedestrianDensityMultiplier },
+                { "trafficDensityMultiplier", alert.TrafficDensityMultiplier },
                 { "restrictedItemIds", restricted }
             };
         }
@@ -765,6 +792,28 @@ namespace NeonDistrict.Core.Persistence
             };
             if (c.RemainingTimeSeconds.HasValue)
                 map["remainingTimeSeconds"] = c.RemainingTimeSeconds.Value;
+            if (c.ShadowTrailStage != ShadowTrailStage.Available || c.ShadowTrailChoice != ShadowTrailDeliveryChoice.None || c.ShadowTrail != null)
+            {
+                map["shadowTrailStage"] = c.ShadowTrailStage.ToString();
+                map["shadowTrailChoice"] = c.ShadowTrailChoice.ToString();
+                if (c.ShadowTrail != null)
+                {
+                    map["shadowTrail"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                    {
+                        { "stage", c.ShadowTrail.Stage.ToString() },
+                        { "deliveryChoice", c.ShadowTrail.DeliveryChoice.ToString() },
+                        { "targetBehavior", c.ShadowTrail.TargetBehavior.ToString() },
+                        { "suspicion", c.ShadowTrail.Suspicion },
+                        { "targetLostSeconds", c.ShadowTrail.TargetLostSeconds },
+                        { "investigationProgress", c.ShadowTrail.InvestigationProgress },
+                        { "intelAcquired", c.ShadowTrail.IntelAcquired },
+                        { "targetAlerted", c.ShadowTrail.TargetAlerted },
+                        { "employerFactionId", c.ShadowTrail.EmployerFactionId ?? string.Empty },
+                        { "rivalFactionId", c.ShadowTrail.RivalFactionId ?? string.Empty },
+                        { "failReason", c.ShadowTrail.FailReason ?? string.Empty }
+                    };
+                }
+            }
             return map;
         }
 
@@ -957,6 +1006,7 @@ namespace NeonDistrict.Core.Persistence
                 CityAlertState cityAlert = MapToCityAlert(GetObject(map, "cityAlert"));
                 List<VehicleUpgradeAndInsuranceState> vehicleUpgrades = MapToVehicleUpgrades(GetList(map, "vehicleUpgrades"), vehicles);
                 WeatherLightingState weatherState = MapToWeatherState(GetObject(map, "weatherState"));
+                List<TradePriceModifierEntry> tradePriceModifiers = MapToTradePriceModifiers(GetList(map, "tradePriceModifiers"));
 
                 snapshot = new GameSaveSnapshot
                 {
@@ -973,7 +1023,8 @@ namespace NeonDistrict.Core.Persistence
                     Events = events,
                     CityAlert = cityAlert,
                     VehicleUpgrades = vehicleUpgrades,
-                    WeatherState = weatherState
+                    WeatherState = weatherState,
+                    TradePriceModifiers = tradePriceModifiers
                 };
                 return true;
             }
@@ -996,6 +1047,43 @@ namespace NeonDistrict.Core.Persistence
             if (!string.IsNullOrEmpty(ghStr))
             {
                 Enum.TryParse(ghStr, true, out garageHeistStage);
+            }
+            ShadowTrailStage shadowTrailStage = ShadowTrailStage.Available;
+            string stStr = GetString(cm, "shadowTrailStage", string.Empty);
+            if (!string.IsNullOrEmpty(stStr))
+            {
+                Enum.TryParse(stStr, true, out shadowTrailStage);
+            }
+            ShadowTrailDeliveryChoice shadowTrailChoice = ShadowTrailDeliveryChoice.None;
+            string scStr = GetString(cm, "shadowTrailChoice", string.Empty);
+            if (!string.IsNullOrEmpty(scStr))
+            {
+                Enum.TryParse(scStr, true, out shadowTrailChoice);
+            }
+            ShadowTrailContractState shadowTrailState = null;
+            var stMap = GetObject(cm, "shadowTrail");
+            if (stMap != null)
+            {
+                ShadowTrailStage innerStage = shadowTrailStage;
+                Enum.TryParse(GetString(stMap, "stage", shadowTrailStage.ToString()), true, out innerStage);
+                ShadowTrailDeliveryChoice innerChoice = shadowTrailChoice;
+                Enum.TryParse(GetString(stMap, "deliveryChoice", shadowTrailChoice.ToString()), true, out innerChoice);
+                ShadowTrailTargetBehavior targetBehavior = ShadowTrailTargetBehavior.Normal;
+                Enum.TryParse(GetString(stMap, "targetBehavior", "Normal"), true, out targetBehavior);
+                shadowTrailState = new ShadowTrailContractState
+                {
+                    Stage = innerStage,
+                    DeliveryChoice = innerChoice,
+                    TargetBehavior = targetBehavior,
+                    Suspicion = Math.Max(0.0, GetDouble(stMap, "suspicion", 0.0)),
+                    TargetLostSeconds = Math.Max(0.0, GetDouble(stMap, "targetLostSeconds", 0.0)),
+                    InvestigationProgress = Math.Max(0.0, Math.Min(1.0, GetDouble(stMap, "investigationProgress", 0.0))),
+                    IntelAcquired = GetBool(stMap, "intelAcquired", false),
+                    TargetAlerted = GetBool(stMap, "targetAlerted", false),
+                    EmployerFactionId = GetString(stMap, "employerFactionId", string.Empty),
+                    RivalFactionId = GetString(stMap, "rivalFactionId", string.Empty),
+                    FailReason = GetString(stMap, "failReason", string.Empty)
+                };
             }
             ContractApproach approach;
             if (!Enum.TryParse(GetString(cm, "approach", "None"), true, out approach))
@@ -1025,6 +1113,9 @@ namespace NeonDistrict.Core.Persistence
                 RemainingTimeSeconds = remaining,
                 Stage = stage,
                 GarageHeistStage = garageHeistStage,
+                ShadowTrailStage = shadowTrailStage,
+                ShadowTrailChoice = shadowTrailChoice,
+                ShadowTrail = shadowTrailState,
                 Approach = approach,
                 DepositAccount = depositAccount,
                 LockedDeposit = GetLong(cm, "lockedDeposit", 0),
@@ -1146,8 +1237,57 @@ namespace NeonDistrict.Core.Persistence
                 BlackMarketFeeSurcharge = Math.Max(0.0, GetDouble(am, "blackMarketFeeSurcharge", 0.0)),
                 RoadblockCount = Math.Max(0, GetInt(am, "roadblockCount", 0)),
                 PatrolDensityMultiplier = Math.Max(0.0, GetDouble(am, "patrolDensityMultiplier", 1.0)),
+                PedestrianDensityMultiplier = Math.Max(0.0, GetDouble(am, "pedestrianDensityMultiplier", DefaultPedestrianDensityForLevel(level))),
+                TrafficDensityMultiplier = Math.Max(0.0, GetDouble(am, "trafficDensityMultiplier", DefaultTrafficDensityForLevel(level))),
                 RestrictedItemIds = restricted
             };
+        }
+
+        private static double DefaultPedestrianDensityForLevel(CityAlertLevel level)
+        {
+            switch (level)
+            {
+                case CityAlertLevel.Medium: return 0.75;
+                case CityAlertLevel.High: return 0.45;
+                case CityAlertLevel.Lockdown: return 0.20;
+                default: return 1.0;
+            }
+        }
+
+        private static double DefaultTrafficDensityForLevel(CityAlertLevel level)
+        {
+            switch (level)
+            {
+                case CityAlertLevel.Medium: return 0.80;
+                case CityAlertLevel.High: return 0.55;
+                case CityAlertLevel.Lockdown: return 0.25;
+                default: return 1.0;
+            }
+        }
+
+        private static List<TradePriceModifierEntry> MapToTradePriceModifiers(List<object> rawList)
+        {
+            var list = new List<TradePriceModifierEntry>();
+            if (rawList == null)
+            {
+                return list;
+            }
+
+            for (int i = 0; i < rawList.Count; i++)
+            {
+                var tm = rawList[i] as Dictionary<string, object>;
+                if (tm == null) continue;
+                string fid = GetString(tm, "factionId", string.Empty);
+                if (string.IsNullOrWhiteSpace(fid)) continue;
+                list.Add(new TradePriceModifierEntry
+                {
+                    FactionId = fid,
+                    RateDelta = GetDouble(tm, "rateDelta", 0.0),
+                    SourceReason = GetString(tm, "sourceReason", string.Empty),
+                    LastUpdatedRunId = GetString(tm, "lastUpdatedRunId", string.Empty)
+                });
+            }
+            return list;
         }
 
         private static List<VehicleUpgradeAndInsuranceState> MapToVehicleUpgrades(

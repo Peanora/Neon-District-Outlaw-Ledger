@@ -91,6 +91,8 @@ namespace NeonDistrict.Core
             typeof(ContractStateMachine).GetField("_activeContract", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly FieldInfo ContractIdempotentOpsField =
             typeof(ContractStateMachine).GetField("_idempotentOps", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo ContractSettledByRunIdField =
+            typeof(ContractStateMachine).GetField("_settledByRunId", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly FieldInfo ContractNextRunNumberField =
             typeof(ContractStateMachine).GetField("_nextRunNumber", BindingFlags.Instance | BindingFlags.NonPublic);
 
@@ -103,6 +105,7 @@ namespace NeonDistrict.Core
         public DomainEventLog EventLog { get; private set; }
         public AccountLedger Ledger { get; private set; }
         public FactionReputationService Factions { get; private set; }
+        public TradePriceModifierService TradePrices { get; private set; }
         public VehicleRegistry Vehicles { get; private set; }
         public ContractStateMachine Contracts { get; private set; }
         public PlayerCombatModel Combat { get; private set; }
@@ -295,6 +298,33 @@ namespace NeonDistrict.Core
             return Contracts.FailContractVehicleDestroyed(targetVehicleId, idempotencyKey);
         }
 
+        public ContractOperationResult AdvanceShadowTrailStage(
+            ShadowTrailStage nextStage,
+            string idempotencyKey,
+            ShadowTrailDeliveryChoice choice = ShadowTrailDeliveryChoice.None)
+        {
+            return Contracts.AdvanceShadowTrailStage(nextStage, idempotencyKey, choice);
+        }
+
+        public ContractOperationResult ChooseShadowTrailDelivery(
+            ShadowTrailDeliveryChoice choice,
+            string idempotencyKey)
+        {
+            return Contracts.ChooseShadowTrailDelivery(choice, idempotencyKey);
+        }
+
+        public ContractOperationResult SettleShadowTrailContract(string runId, string idempotencyKey)
+        {
+            return Contracts.SettleShadowTrail(runId, idempotencyKey);
+        }
+
+        public long CalculateTradePrice(string factionId, long basePrice)
+        {
+            return TradePrices != null
+                ? TradePrices.CalculateFinalPrice(factionId, basePrice)
+                : Factions.CalculateAdjustedPrice(factionId, basePrice);
+        }
+
         public WeatherLightingState GetWeatherLightingState()
         {
             return _weatherState.Clone();
@@ -420,6 +450,16 @@ namespace NeonDistrict.Core
             if (active != null && active.RunId == _activeContractTimer.RunId)
                 contractRemainingSeconds ??= _activeContractTimer.Seconds;
 
+            var tradeModifiers = new List<TradePriceModifierEntry>();
+            if (TradePrices != null)
+            {
+                IReadOnlyList<TradePriceModifierEntry> currentMods = TradePrices.GetAllModifiers();
+                for (int i = 0; i < currentMods.Count; i++)
+                {
+                    tradeModifiers.Add(currentMods[i].Clone());
+                }
+            }
+
             return new GameSaveSnapshot
             {
                 SlotIndex = slotIndex,
@@ -435,7 +475,8 @@ namespace NeonDistrict.Core
                 Events = events,
                 CityAlert = CityAlert.GetState(),
                 VehicleUpgrades = vehicleUpgrades,
-                WeatherState = _weatherState.Clone()
+                WeatherState = _weatherState.Clone(),
+                TradePriceModifiers = tradeModifiers
             };
         }
 
@@ -595,7 +636,10 @@ namespace NeonDistrict.Core
                 }
             }
 
-            Contracts = new ContractStateMachine(Catalog, Ledger, Factions, Vehicles, EventLog);
+            TradePrices = new TradePriceModifierService(Factions, EventLog);
+            TradePrices.RestoreModifiers(snapshot.TradePriceModifiers);
+
+            Contracts = new ContractStateMachine(Catalog, Ledger, Factions, Vehicles, EventLog, TradePrices);
             RestoreContractsFromSnapshotAndEvents(snapshot, orderedEvents);
 
             CityAlert = new CityAlertService(Catalog, EventLog);
@@ -841,6 +885,9 @@ namespace NeonDistrict.Core
             var idempotentOps = ContractIdempotentOpsField != null
                 ? ContractIdempotentOpsField.GetValue(Contracts) as Dictionary<string, ContractOperationResult>
                 : null;
+            var settledByRunId = ContractSettledByRunIdField != null
+                ? ContractSettledByRunIdField.GetValue(Contracts) as Dictionary<string, ContractOperationResult>
+                : null;
 
             var statesByRunId = new Dictionary<string, ActiveContractState>(StringComparer.Ordinal);
             long maxRunNumber = 0;
@@ -858,6 +905,10 @@ namespace NeonDistrict.Core
                         {
                             statesByRunId[restored.RunId] = restored;
                             maxRunNumber = Math.Max(maxRunNumber, ParseRunNumber(restored.RunId));
+                            if (settledByRunId != null && restored.Stage == ContractStage.Completed)
+                            {
+                                settledByRunId[restored.RunId] = ContractOperationResult.Success(restored);
+                            }
                         }
                     }
                 }
@@ -1045,6 +1096,9 @@ namespace NeonDistrict.Core
                 RivalFactionId = hasCfg ? cfg.RivalFactionId : string.Empty,
                 Stage = cs.Stage,
                 GarageHeistStage = cs.GarageHeistStage,
+                ShadowTrailStage = cs.ShadowTrailStage,
+                ShadowTrailChoice = cs.ShadowTrailChoice,
+                ShadowTrail = cs.ShadowTrail != null ? cs.ShadowTrail.Clone() : null,
                 Approach = cs.Approach,
                 DepositAccount = cs.DepositAccount,
                 LockedDeposit = cs.LockedDeposit,
@@ -1146,8 +1200,9 @@ namespace NeonDistrict.Core
             EventLog = new DomainEventLog();
             Ledger = new AccountLedger(InitialEconomy, Catalog, EventLog);
             Factions = new FactionReputationService(Catalog, EventLog);
+            TradePrices = new TradePriceModifierService(Factions, EventLog);
             Vehicles = new VehicleRegistry(Catalog, Ledger, EventLog, Factions);
-            Contracts = new ContractStateMachine(Catalog, Ledger, Factions, Vehicles, EventLog);
+            Contracts = new ContractStateMachine(Catalog, Ledger, Factions, Vehicles, EventLog, TradePrices);
             Combat = new PlayerCombatModel(Catalog, Ledger, EventLog, equipDefaultWeapons);
             CityAlert = new CityAlertService(Catalog, EventLog);
             _weatherState = CreateWeatherStateForMode(WeatherMode.ClearDusk);
@@ -1276,6 +1331,9 @@ namespace NeonDistrict.Core
                 RemainingTimeSeconds = remainingTimeSeconds,
                 Stage = state.Stage,
                 GarageHeistStage = state.GarageHeistStage,
+                ShadowTrailStage = state.ShadowTrailStage,
+                ShadowTrailChoice = state.ShadowTrailChoice,
+                ShadowTrail = state.ShadowTrail != null ? state.ShadowTrail.Clone() : null,
                 Approach = state.Approach,
                 DepositAccount = state.DepositAccount,
                 LockedDeposit = state.LockedDeposit,

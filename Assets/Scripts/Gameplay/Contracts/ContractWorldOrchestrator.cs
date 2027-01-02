@@ -22,7 +22,8 @@ namespace NeonDistrict.Gameplay.Contracts
         EncryptedConvoy = 0,
         IndustrialStronghold = 1,
         HighWantedBreakout = 2,
-        BlackMarketGarageHeist = 3
+        BlackMarketGarageHeist = 3,
+        ShadowTrail = 4
     }
 
     public sealed class ContractWorldObjective
@@ -60,6 +61,7 @@ namespace NeonDistrict.Gameplay.Contracts
         private UrbanAudioController _audioController;
         private CityRoadblockDirector _roadblockDirector;
         private PlayerVehicleMountController _vehicleMountController;
+        private ShadowTrailWorldController _shadowTrailController;
 
         private Transform _worldContractsRoot;
         private readonly List<GameObject> _spawnedObjects = new List<GameObject>();
@@ -122,6 +124,9 @@ namespace NeonDistrict.Gameplay.Contracts
         public ContractApproach CurrentApproach => _stateMachine?.ActiveContract?.Approach ?? ContractApproach.None;
         public ContractMissionKind ActiveMissionKind => _activeKind;
         public bool IsGarageHeistActive => HasActiveWorldContract && _activeKind == ContractMissionKind.BlackMarketGarageHeist;
+        public bool IsShadowTrailActive => HasActiveWorldContract && _activeKind == ContractMissionKind.ShadowTrail;
+        public ShadowTrailStage CurrentShadowTrailStage => _stateMachine?.ActiveContract?.ShadowTrailStage ?? ShadowTrailStage.Available;
+        public ShadowTrailWorldController ShadowTrailController => _shadowTrailController;
         public ContractWorldObjective CurrentObjective { get; private set; }
         public float RemainingTimeSeconds { get; private set; }
         public bool IsAlarmActive { get; private set; }
@@ -159,6 +164,34 @@ namespace NeonDistrict.Gameplay.Contracts
         public void BindVehicleMountController(PlayerVehicleMountController mountController)
         {
             _vehicleMountController = mountController;
+            _shadowTrailController?.BindVehicleMountController(mountController);
+        }
+
+        public ShadowTrailWorldSnapshot GetShadowTrailSnapshot()
+        {
+            return _shadowTrailController != null ? _shadowTrailController.GetShadowTrailSnapshot() : default;
+        }
+
+        public ContractOperationResult SelectShadowTrailDelivery(ShadowTrailDeliveryChoice choice, string idempotencyKey = null)
+        {
+            if (!IsShadowTrailActive || _shadowTrailController == null)
+            {
+                return ContractOperationResult.Failure(ContractErrors.NoActiveContract, "No active ShadowTrail contract.");
+            }
+            var res = _shadowTrailController.SelectDeliveryChoice(choice, idempotencyKey);
+            SyncShadowTrailState();
+            return res;
+        }
+
+        public bool TryRetryShadowTrailTailing()
+        {
+            if (!IsShadowTrailActive || _shadowTrailController == null)
+            {
+                return false;
+            }
+            bool ok = _shadowTrailController.RetryTailing();
+            SyncShadowTrailState();
+            return ok;
         }
 
         public void Initialize(
@@ -191,11 +224,62 @@ namespace NeonDistrict.Gameplay.Contracts
                 _worldContractsRoot = go.transform;
             }
 
+            EnsureShadowTrailController();
             CleanupAllWorldContractObjects();
 
             if (HasActiveWorldContract)
             {
                 RestoreWorldStateFromActiveContract(remainingTimeOverride: null);
+            }
+        }
+
+        private void EnsureShadowTrailController()
+        {
+            if (_shadowTrailController == null)
+            {
+                _shadowTrailController = GetComponent<ShadowTrailWorldController>() ?? gameObject.AddComponent<ShadowTrailWorldController>();
+                _shadowTrailController.OnStageChanged += HandleShadowTrailStageChanged;
+                _shadowTrailController.OnShadowTrailEnded += HandleShadowTrailEnded;
+            }
+
+            _shadowTrailController.Initialize(
+                _stateMachine,
+                _configCatalog,
+                _wantedDirector,
+                _playerRig,
+                _assetCatalog,
+                _focusState,
+                _audioController,
+                _vehicleMountController);
+        }
+
+        private void HandleShadowTrailStageChanged(ActiveContractState state, string statusMessage)
+        {
+            SyncShadowTrailState();
+            if (!string.IsNullOrEmpty(statusMessage))
+            {
+                LastStatusMessage = statusMessage;
+            }
+            OnContractWorldStageUpdated?.Invoke(state, LastStatusMessage);
+        }
+
+        private void HandleShadowTrailEnded(ActiveContractState state, bool succeeded)
+        {
+            CurrentObjective = null;
+            if (_shadowTrailController != null && !string.IsNullOrEmpty(_shadowTrailController.StatusMessageZh))
+            {
+                LastStatusMessage = _shadowTrailController.StatusMessageZh;
+            }
+            OnContractWorldEnded?.Invoke(state, succeeded);
+        }
+
+        private void SyncShadowTrailState()
+        {
+            if (_shadowTrailController == null) return;
+            CurrentObjective = _shadowTrailController.CurrentObjective;
+            if (!string.IsNullOrEmpty(_shadowTrailController.StatusMessageZh))
+            {
+                LastStatusMessage = _shadowTrailController.StatusMessageZh;
             }
         }
 
@@ -222,6 +306,14 @@ namespace NeonDistrict.Gameplay.Contracts
                 : defaultLimit;
             IsLootCollected = active.Stage == ContractStage.Escape || active.Stage == ContractStage.Settlement;
             IsAlarmActive = active.Stage == ContractStage.Execution && active.Approach == ContractApproach.Assault;
+
+            if (_activeKind == ContractMissionKind.ShadowTrail)
+            {
+                EnsureShadowTrailController();
+                bool started = _shadowTrailController.StartOrRestoreActiveContract();
+                SyncShadowTrailState();
+                return started;
+            }
 
             switch (active.Stage)
             {
@@ -324,6 +416,14 @@ namespace NeonDistrict.Gameplay.Contracts
             RemainingTimeSeconds = Mathf.Max(30f, cfg.TimeLimitSeconds);
             IsLootCollected = false;
             IsAlarmActive = false;
+
+            if (_activeKind == ContractMissionKind.ShadowTrail)
+            {
+                EnsureShadowTrailController();
+                _shadowTrailController.StartOrRestoreActiveContract();
+                SyncShadowTrailState();
+                return res;
+            }
 
             SpawnPreparationScene(_activeKind, cfg);
             LastStatusMessage = _activeKind == ContractMissionKind.BlackMarketGarageHeist
@@ -455,6 +555,16 @@ namespace NeonDistrict.Gameplay.Contracts
                 return ContractOperationResult.Failure(ContractErrors.NoActiveContract, "No active contract.");
             }
 
+            if (IsShadowTrailActive && _shadowTrailController != null)
+            {
+                var stRes = _shadowTrailController.CompleteExtractionAndSettle(idempotencyKey);
+                if (stRes.Ok)
+                {
+                    CleanupAllWorldContractObjects();
+                }
+                return stRes;
+            }
+
             string contractId = _stateMachine.ActiveContract.ContractId;
             string key = string.IsNullOrWhiteSpace(idempotencyKey)
                 ? $"contract_settle_{contractId}_{++_opSerial}"
@@ -574,7 +684,19 @@ namespace NeonDistrict.Gameplay.Contracts
 
         public bool TryInteractWithCurrentObjective(ContractApproach preferredApproach = ContractApproach.Stealth)
         {
-            if (!HasActiveWorldContract || CurrentObjective == null)
+            if (!HasActiveWorldContract)
+            {
+                return false;
+            }
+
+            if (IsShadowTrailActive && _shadowTrailController != null)
+            {
+                bool interacted = _shadowTrailController.TryInteractWithCurrentObjective();
+                SyncShadowTrailState();
+                return interacted;
+            }
+
+            if (CurrentObjective == null)
             {
                 return false;
             }
@@ -645,6 +767,8 @@ namespace NeonDistrict.Gameplay.Contracts
             IsHeistRoadblockBreached = false;
             _rollerDoorAnimActive = false;
             _rollerDoorAnimElapsed = 0f;
+
+            _shadowTrailController?.CleanupEntities();
 
             if (_roadblockDirector != null)
             {
@@ -755,6 +879,11 @@ namespace NeonDistrict.Gameplay.Contracts
                         _rollerDoorAnimActive = false;
                     }
                 }
+            }
+
+            if (IsShadowTrailActive && _shadowTrailController != null)
+            {
+                CurrentObjective = _shadowTrailController.CurrentObjective;
             }
 
             // Garage Heist target vehicle durability & safehouse delivery zone monitoring
@@ -1559,6 +1688,12 @@ namespace NeonDistrict.Gameplay.Contracts
 
         private static ContractMissionKind ResolveMissionKind(string contractId)
         {
+            if (string.Equals(contractId, ContractStateMachine.ShadowTrailContractId, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(contractId, "ShadowTrail", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(contractId, "暗线追踪", StringComparison.OrdinalIgnoreCase))
+            {
+                return ContractMissionKind.ShadowTrail;
+            }
             if (string.Equals(contractId, ContractStateMachine.GarageHeistContractId, StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(contractId, "BlackMarketGarageHeist", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(contractId, "GarageHeist", StringComparison.OrdinalIgnoreCase))

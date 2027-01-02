@@ -44,10 +44,16 @@ namespace NeonDistrict.Gameplay.Vehicles
 
         public event Action<bool, RealisticVehicleController> OnMountStateChanged;
         public event Action<RealisticVehicleController, string, string> OnMountRejected;
+        public event Action<string, string, RealisticVehicleController> OnVehicleSignatureChanged;
 
         public InputOwnerMode ActiveInputOwner { get; private set; } = InputOwnerMode.PlayerOnFoot;
         public bool IsMounted => TryGetDrivenVehicle(out _);
         public RealisticVehicleController CurrentVehicle => TryGetDrivenVehicle(out var vehicle) ? vehicle : null;
+        public string CurrentVehicleSignatureId =>
+            TryGetDrivenVehicle(out var vehicle) ? vehicle.VehicleSignatureId : string.Empty;
+        public string LastMountedVehicleSignatureId { get; private set; } = string.Empty;
+        public Vector3 CurrentVelocity =>
+            TryGetDrivenVehicle(out var vehicle) ? vehicle.CurrentVelocity : Vector3.zero;
         public bool IsDashboardVisible => IsMounted;
         public VehicleDashboardState CurrentDashboard =>
             TryGetDrivenVehicle(out var vehicle) ? vehicle.GetDashboardState() : default;
@@ -117,6 +123,7 @@ namespace NeonDistrict.Gameplay.Vehicles
             ActiveInputOwner = InputOwnerMode.PlayerOnFoot;
             _currentVehicle = null;
             _cooldownTimer = 0f;
+            LastMountedVehicleSignatureId = string.Empty;
             LastMountRejected = false;
             LastRejectionCode = string.Empty;
             LastRejectionReason = string.Empty;
@@ -256,8 +263,12 @@ namespace NeonDistrict.Gameplay.Vehicles
             _cameraVel = Vector3.zero;
             _cooldownTimer = toggleCooldown;
             MountCount++;
+            string previousSig = LastMountedVehicleSignatureId;
+            string currentSig = vehicle.VehicleSignatureId;
+            LastMountedVehicleSignatureId = currentSig;
             _audioController?.PlayInteract();
             OnMountStateChanged?.Invoke(true, _currentVehicle);
+            OnVehicleSignatureChanged?.Invoke(previousSig, currentSig, _currentVehicle);
             return true;
         }
 
@@ -304,6 +315,10 @@ namespace NeonDistrict.Gameplay.Vehicles
             DismountCount++;
             _audioController?.PlayInteract();
             OnMountStateChanged?.Invoke(false, prevVehicle);
+            OnVehicleSignatureChanged?.Invoke(
+                prevVehicle != null ? prevVehicle.VehicleSignatureId : LastMountedVehicleSignatureId,
+                string.Empty,
+                prevVehicle);
         }
 
         private void OnDisable() => DismountCurrentVehicle();

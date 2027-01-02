@@ -10,6 +10,7 @@ namespace NeonDistrict.Gameplay.Vehicles
     public struct VehicleDashboardState
     {
         public string VehicleId;
+        public string VehicleSignatureId;
         public string DisplayName;
         public string VehicleClass;
         public float SpeedMps;
@@ -32,11 +33,19 @@ namespace NeonDistrict.Gameplay.Vehicles
     {
         private const float WorldHalfLimit = 93f;
         private const float ImpactDamageSpeedThreshold = 6.5f;
+        private static int s_signatureSerial;
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void ResetSignatureSerial()
+        {
+            s_signatureSerial = 0;
+        }
 
         [Header("Runtime Identity")]
         [SerializeField] private string vehicleId = "veh_sedan_01";
         [SerializeField] private string displayName = "日常轿车";
         [SerializeField] private string vehicleClass = "Sedan";
+        private string _vehicleSignatureId;
 
         [Header("Handling Specs")]
         [SerializeField] private float topSpeed = 34f;
@@ -95,6 +104,17 @@ namespace NeonDistrict.Gameplay.Vehicles
         public event Action<RealisticVehicleController, int, int> OnDurabilityChanged;
 
         public string VehicleId => vehicleId;
+        public string VehicleSignatureId
+        {
+            get
+            {
+                if (string.IsNullOrEmpty(_vehicleSignatureId))
+                {
+                    _vehicleSignatureId = BuildVehicleSignatureId();
+                }
+                return _vehicleSignatureId;
+            }
+        }
         public string DisplayName => displayName;
         public string VehicleClass => vehicleClass;
         public float TopSpeed => topSpeed;
@@ -122,6 +142,14 @@ namespace NeonDistrict.Gameplay.Vehicles
                 if (!body) return 0f;
                 Vector3 velocity = SanitizeVector3(body.linearVelocity);
                 return new Vector2(velocity.x, velocity.z).magnitude;
+            }
+        }
+        public Vector3 CurrentVelocity
+        {
+            get
+            {
+                var body = _rb ? _rb : GetComponent<Rigidbody>();
+                return body ? SanitizeVector3(body.linearVelocity) : Vector3.zero;
             }
         }
         public float DisplaySpeedKph => CurrentSpeedMps * 3.6f;
@@ -168,6 +196,7 @@ namespace NeonDistrict.Gameplay.Vehicles
 
             _nitroCurrent = nitroCapacity;
             _currentState = initialState;
+            _vehicleSignatureId = BuildVehicleSignatureId();
 
             ConfigurePhysicsBody();
             _presentation ??= new VehiclePresentation(transform);
@@ -420,12 +449,28 @@ namespace NeonDistrict.Gameplay.Vehicles
             transform.SetPositionAndRotation(SanitizeVector3(position), Quaternion.Euler(0f, yawDegrees, 0f));
         }
 
+        public void SetVehicleSignatureId(string signatureId)
+        {
+            if (!string.IsNullOrWhiteSpace(signatureId))
+            {
+                _vehicleSignatureId = signatureId.Trim();
+            }
+        }
+
+        private string BuildVehicleSignatureId()
+        {
+            string cls = string.IsNullOrEmpty(vehicleClass) ? "Vehicle" : vehicleClass;
+            string id = string.IsNullOrEmpty(vehicleId) ? "veh" : vehicleId;
+            return $"{cls}:{id}:{++s_signatureSerial:D3}";
+        }
+
         public VehicleDashboardState GetDashboardState()
         {
             float spd = CurrentSpeedMps;
             return new VehicleDashboardState
             {
                 VehicleId = vehicleId,
+                VehicleSignatureId = VehicleSignatureId,
                 DisplayName = displayName,
                 VehicleClass = vehicleClass,
                 SpeedMps = spd,
